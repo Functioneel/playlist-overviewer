@@ -1,0 +1,13 @@
+# local config (contains your paths / client id / linked playlists)
+config.json
+
+# local caches: OAuth tokens and Spotify playlist snapshots
+cache/
+data/
+
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.env
