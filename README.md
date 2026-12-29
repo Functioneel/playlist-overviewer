@@ -200,10 +200,25 @@ checked track:
 
 ### Adding the downloaded file to the Traktor playlist
 
-When a finished job has left an audio file in the playlist's folder whose
-name matches the track (title, plus a word of the artist — files that were
-not there before the command ran win), the Command output panel shows an
-**＋ Add to Traktor: <folder> / <playlist> (n)** button.  Pressing it:
+When a finished job has produced an audio file for the track, the Command
+output panel shows an **＋ Add to Traktor: <folder> / <playlist> (n)** button.
+The file is found in this order:
+
+1. the file the command itself reported as its result in its output
+   (`succeeded:` / `downloading:` lines naming a file that now exists — this
+   also catches a re-download that overwrote a file that was already there);
+2. a new audio file in the playlist's folder (not there before the command
+   ran) whose name matches the track's title — the artist is not required,
+   downloaders often name files `01 - Title.flac`;
+3. the output said **already exists** (sockseek skips tracks it finds in the
+   folder, whatever format): the existing file named after the track's
+   title in the playlist's folder is offered — **unless the template asks
+   for lossless** (`--format aiff,flac` and the like) and the file is an
+   mp3/m4a/ogg/opus/wma: an mp3 is what you want to replace, so it does not
+   count as the track being there.  A lossless file that is there (e.g. an
+   aiff) is offered.
+
+Pressing the button:
 
 1. refuses while Traktor is running (Traktor rewrites `collection.nml` on
    exit and would lose the change);
@@ -219,7 +234,9 @@ not there before the command ran win), the Command output panel shows an
 
 The edit is surgical text surgery on the XML (all other lines of the file
 stay byte-for-byte identical) and the result is validated as XML before it
-is written.  The plan can be inspected without writing with
+is written.  The plan is remembered with the job, so the button is still
+there after a page reload or server restart.  It can be inspected without
+writing with
 `POST /api/traktor/import {"job_id": …}`; add `"apply": true` to write
 (a `"files"` list overrides the detected files).
 

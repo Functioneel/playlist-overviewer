@@ -1068,12 +1068,59 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual(again["added_to_playlist_count"], 0)
         self.assertEqual(len(again["already_in_playlist"]), 1)
 
+    def test_mp3_does_not_count_as_existing_when_template_wants_lossless(self):
+        # the "downloader" reports the track as already there (sockseek does
+        # that when a file of any format is in the folder)
+        tmp = tempfile.mkdtemp(prefix="po-mp3-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            os.makedirs(lib)
+            mp3 = os.path.join(lib, "Some Missing Song - Artist X.mp3")
+            with open(mp3, "wb") as fh:
+                fh.write(b"x")
+            a = app_mod.App(os.path.join(tmp, "config.json"))
+            link = {"name": "One", "spotify": {"id": "plA", "name": "One"},
+                    "traktor": "Big List / List"}
+            a.cfg["playlists"] = [link]
+
+            def fake_job(template):
+                job = a._new_job("plA", "spMissing", "Some Missing Song", "Artist X",
+                                 template, ["x"], lib, "https://open.spotify.com/track/spMissing")
+                job["_track"] = {"title": "Some Missing Song", "artist": "Artist X"}
+                job["_before"] = {os.path.normcase(mp3)}       # the mp3 was there before
+                job["output"] = ["[002] SongJob: already exists: Artist X - Some Missing Song"]
+                job["status"] = "done"
+                job["started_at"] = time.time() - 5
+                job["ended_at"] = time.time()
+                a._jobs = [job]
+                return job
+
+            # template requires lossless (--format aiff,flac): the mp3 is NOT the
+            # track "already being there" -> nothing offered by the importer
+            job = fake_job('"dl.exe" --song "{artist} - {title}" --format aiff,flac -o .')
+            self.assertEqual(a.plan_traktor_import(job["id"])["files"], [])
+            # a template that accepts mp3: the existing mp3 is offered
+            job = fake_job('"dl.exe" --song "{artist} - {title}" -o .')
+            self.assertEqual(a.plan_traktor_import(job["id"])["files"], [mp3])
+            # lossless template but the existing file is lossless: offered
+            aiff = os.path.join(lib, "Some Missing Song - Artist X.aiff")
+            with open(aiff, "wb") as fh:
+                fh.write(b"x")
+            a.cfg["command"] = '"dl.exe" --format aiff,flac {link}'
+            files = a.find_existing_track_files(link, {"title": "Some Missing Song",
+                                                       "artist": "Artist X",
+                                                       "_command": a.cfg["command"]},
+                                               lib, local_only=True)
+            self.assertEqual(files, [aiff])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_import_refuses_while_traktor_is_open(self):
         code = "print('ok')"
         self.app.cfg["command"] = self._print_command(code)
         res = self.app.run_command("plA", "spMissing")
         self._wait_job(res["job_id"])
-        orig = app_mod.App.traktor_running
+        orig = app_mod.App.__dict__["traktor_running"]
         app_mod.App.traktor_running = staticmethod(lambda: True)
         try:
             with self.assertRaises(ValueError) as ctx:

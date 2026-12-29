@@ -478,6 +478,43 @@ class App:
     AUDIO_EXTS = (".aiff", ".aif", ".flac", ".wav", ".mp3", ".m4a", ".ogg", ".opus",
                   ".wma", ".mp4")
 
+    @staticmethod
+    def is_lossless_command(command: str) -> bool:
+        """Does the command template require lossless files (``--format aiff,flac``)?
+
+        Such a template will never download an mp3 itself; a local mp3 is what
+        the user wants to replace, so it must not be treated as "already
+        there" when a track is reported as existing.
+        """
+        cmd = (command or "").lower()
+        if not cmd:
+            return False
+        m = re.search(r"--format(?:=|\s+)([\w,|]+)", cmd)
+        if not m:
+            return False
+        fmts = {f.strip() for f in m.group(1).split(",") if f.strip()}
+        if not fmts:
+            return False
+        return "mp3" not in fmts and bool(fmts & {"flac", "aiff", "aif", "wav", "alac", "wma"})
+
+    # audio extensions that are not lossless: they are "wrong quality" when
+    # the template insists on lossless
+    LOSSY_EXTS = (".mp3", ".m4a", ".ogg", ".opus", ".wma")
+    LOSSLESS_EXTS = (".aiff", ".aif", ".flac", ".wav", ".alac")
+
+    def existing_file_allowed(self, path: str, command: str) -> bool:
+        """Is an already-present file acceptable as the track's result?
+
+        An mp3 (or other lossy file) is not, when the command template asks
+        for lossless only (``--format aiff,flac``): it is exactly what the
+        user wants to replace, so it must not count as "already there".
+        Other formats and templates that accept mp3 always count.
+        """
+        ext = os.path.splitext(path or "")[1].lower()
+        if ext in self.LOSSY_EXTS and self.is_lossless_command(command):
+            return False
+        return True
+
     def collection_file_keys(self) -> set[str]:
         """Primary keys (VOLUME+DIR+FILE, lowercased) of the current collection."""
         st = self._state()
@@ -508,11 +545,23 @@ class App:
         from match import title_key
         return title_key(t).replace(" ", "")
 
-    def _track_name_matches(self, title: str, artist: str, track: dict) -> bool:
-        """Does a file/folder name contain enough of the Spotify track's title/artist?"""
+    def _track_name_matches(self, title: str, artist: str, track: dict,
+                            need_artist: bool = True, ext: str = "") -> bool:
+        """Does a file/folder name contain enough of the Spotify track's title/artist?
+
+        ``need_artist`` also requires a word of the first artist in the name.
+        Downloads are often named ``01 - Title.flac`` (no artist), so for a file
+        that is new in the folder the title alone is a strong enough hint.
+        ``ext`` is the file's extension (``.mp3``): when the template asks for
+        lossless (``--format aiff,flac``) an existing mp3 does not count as the
+        track "already being there".
+        """
         from match import title_base, title_key
         name = title_key(title)
         if not name:
+            return False
+        # an mp3 does not satisfy a lossless-only template
+        if ext and ext.lower() == ".mp3" and self.is_lossless_command(track.get("_command") or ""):
             return False
         want_title = title_key(track.get("title") or "")
         want_base = title_base(track.get("title") or "") or want_title
@@ -530,7 +579,7 @@ class App:
         if not title_ok:
             return False
         # when the track has an artist, require at least a hint of it
-        if want_artist:
+        if need_artist and want_artist:
             artist_words = [w for w in want_artist.split() if len(w) >= 3]
             if artist_words and not any(w in name for w in artist_words):
                 return False
@@ -559,13 +608,27 @@ class App:
                 path = os.path.join(root, name)
                 norm = os.path.normcase(path)
                 is_new = norm not in before
-                # a brand-new file still in the collection (the previous run
-                # added it / Traktor saw it) may be added to the playlist
-                if not is_new and self._collection_key(path) in coll:
-                    continue
                 rel = os.path.relpath(path, cwd)
                 ctx = os.path.join(os.path.dirname(rel), os.path.splitext(name)[0])
-                if self._track_name_matches(ctx, "", track):
+                # in the collection already: only a file that is new in the
+                # folder can still be meant (e.g. a downloader skipped it
+                # before because it was "already on disk")
+                in_coll = self._collection_key(path) in coll
+                if not is_new and in_coll:
+                    continue
+                # brand-new files: title alone is enough (downloaders often name
+                # files "01 - Title.flac"); files already there need the artist
+                # too, so unrelated tracks aren't picked up
+                ext = os.path.splitext(name)[1].lower()
+                if is_new:
+                    ok = self._track_name_matches(ctx, "", track, need_artist=False, ext=ext)
+                elif not self.existing_file_allowed(path, track.get("_command") or ""):
+                    # an old mp3 where the template wants lossless: it is what
+                    # the user is replacing, not the track being there
+                    ok = False
+                else:
+                    ok = self._track_name_matches(ctx, "", track, need_artist=True, ext=ext)
+                if ok:
                     hits.append((0 if is_new else 1, path))
         hits.sort()
         return [p for _rank, p in hits]
@@ -575,22 +638,162 @@ class App:
         from traktor_import import primary_key
         return primary_key(path).lower()
 
+    def find_existing_track_files(self, link: dict, track: dict, cwd: str = "",
+                                  local_only: bool = False) -> list[str]:
+        """Audio files already on disk that belong to *track* (title alone).
+
+        Used when the downloader reported the track as "already exists": the
+        file that is there (in the playlist folder or anywhere in the Traktor
+        collection's folders) is added to the playlist / collection, even when
+        it is an mp3 that the template's quality conditions would not have
+        picked (the user still wants the track in Traktor).
+        """
+        cwd = cwd or self.playlist_file_dir(link)
+        hits: list[str] = []
+        seen: set[str] = set()
+        roots: list[str] = []
+        if cwd and os.path.isdir(cwd):
+            roots.append(cwd)
+        # also the folders the collection's files live in (the track may be
+        # in a sibling folder, or in the library but not in this playlist).
+        # Never walk a drive root or a huge folder: a collection may contain
+        # a stray entry whose folder is a whole drive - walking that would
+        # take minutes.
+        lib = None if local_only else self._state().library
+        if lib is not None:
+            for t in lib.collection.values():
+                d = os.path.dirname(t.path) if t.path else ""
+                if not d or d in roots or not os.path.isdir(d):
+                    continue
+                if os.path.dirname(d) == d:          # a drive root (X:\\), not a folder
+                    continue
+                try:
+                    if len(os.listdir(d)) > 500:
+                        continue
+                except OSError:
+                    continue
+                roots.append(d)
+        for root in roots:
+            for r, _dirs, files in os.walk(root):
+                for name in files:
+                    if not name.lower().endswith(self.AUDIO_EXTS):
+                        continue
+                    path = os.path.join(r, name)
+                    norm = os.path.normcase(path)
+                    if norm in seen:
+                        continue
+                    seen.add(norm)
+                    rel = os.path.relpath(path, root)
+                    ctx = os.path.join(os.path.dirname(rel), os.path.splitext(name)[0])
+                    # title alone: the downloader said the track already exists,
+                    # so the file that is there is the result.  An mp3 does not
+                    # count when the template asks for lossless: it is what the
+                    # user wants to replace, not "already there".
+                    ext = os.path.splitext(name)[1].lower()
+                    if not self.existing_file_allowed(path, track.get("_command") or ""):
+                        continue
+                    if self._track_name_matches(ctx, "", track, need_artist=False, ext=ext):
+                        hits.append(path)
+        # prefer lossless files when several formats of the same track exist
+        hits.sort(key=lambda p: (0 if p.lower().endswith((".flac", ".aiff", ".aif", ".wav")) else 1, p))
+        return hits
+
+    # output lines in which a downloader reports the file it saved:
+    # "[002] SongJob: succeeded: …, / …: downloading: …, / downloaded: …"
+    _RESULT_LINE_RE = re.compile(
+        r"(?i)\b(?:succeeded|downloading|downloaded|saved|complete|completed|finished)\b")
+
+    def _files_after(self, job: dict) -> list[str]:
+        """Audio files in the job's folder that changed during the run.
+
+        A file counts when it did not exist before the command started, or
+        its modification time changed (sockseek skips a download that it
+        considers "already exists" — a new run leaves the old file in place;
+        a real download rewrites it).
+        """
+        cwd = job.get("cwd") or ""
+        if not cwd or not os.path.isdir(cwd):
+            return []
+        before = job.get("_before") or set()
+        started = job.get("started_at") or 0.0
+        out: list[str] = []
+        for root, _dirs, files in os.walk(cwd):
+            for name in files:
+                if not name.lower().endswith(self.AUDIO_EXTS):
+                    continue
+                path = os.path.join(root, name)
+                norm = os.path.normcase(path)
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    continue
+                if norm not in before or mtime >= started - 2:
+                    out.append(path)
+        return out
+
+    def _result_files(self, job: dict) -> list[str]:
+        """Audio files named in the job's output (absolute paths or in cwd).
+
+        Downloaders print the target file, so this finds the result even when
+        the file name lacks the track title (e.g. "01 - BALANCE.flac") and the
+        file was already there before the command ran.
+        """
+        cwd = job.get("cwd") or ""
+        out: list[str] = []
+        seen: set[str] = set()
+        for line in job.get("output") or []:
+            if not self._RESULT_LINE_RE.search(line):
+                continue
+            for raw in re.findall(r"[^\s\"'<>|]+", line):
+                p = raw.strip().rstrip(",;")
+                if not p.lower().endswith(self.AUDIO_EXTS):
+                    continue
+                if not os.path.isabs(p):
+                    p = os.path.join(cwd, p) if cwd else ""
+                p = os.path.normpath(p)
+                norm = os.path.normcase(p)
+                if p and norm not in seen and os.path.isfile(p):
+                    seen.add(norm)
+                    out.append(p)
+        return out
+
     def plan_traktor_import(self, job_id: str) -> dict:
         """What importing the job's downloaded file into its Traktor playlist would do."""
         job = self.get_job(job_id)
         if job is None:
             raise KeyError("job not found")
         link = self._find_link(job.get("playlist_id") or "")
-        track = job.get("_track") or {"title": job.get("title") or "",
-                                      "artist": job.get("artist") or ""}
-        before = job.get("_before") or set()
-        files = self.find_downloaded_files(link, track, job.get("cwd") or "", before)
+        track = dict(job.get("_track") or {"title": job.get("title") or "",
+                                           "artist": job.get("artist") or ""})
+        # the command template decides whether an old mp3 counts as "exists"
+        track["_command"] = job.get("command") or ""
         traktor_path = str(link.get("traktor") or "")
+        # 1) files the run reported as its result (new or rewritten);
+        # 2) otherwise new files in the folder named after the track
+        #    (matched on the title alone for a brand-new file);
+        # 3) the downloader said "already exists": the track is on disk, but an
+        #    existing file may be the wrong quality (e.g. an mp3 where the
+        #    template asks for flac/aiff) — offer the folder/collection file
+        #    named after the track (title alone) so it still lands in Traktor
+        files: list[str] = list(job.get("result_files") or [])
+        if not files:
+            files = self.find_downloaded_files(link, track, job.get("cwd") or "",
+                                               job.get("_before") or set())
+        if not files and any("already exists" in line.lower()
+                             for line in (job.get("output") or [])):
+            # an existing mp3 only counts as "already there" when the template
+            # accepts mp3s; when it asks for lossless, an mp3 is what the user
+            # wants to replace, so it is not offered as the result
+            files = self.find_existing_track_files(link, track, job.get("cwd") or "",
+                                                       local_only=True)
         out = traktor_import.plan_import(self.cfg.get("traktor_nml", ""), traktor_path, files)
         out["job_id"] = job_id
         out["files"] = files
         out["traktor_playlist"] = traktor_path
         out["traktor_open"] = self.traktor_running()
+        # remember the plan with the job (also survives a page reload)
+        with self._lock:
+            job["_plan"] = out
         return out
 
     @staticmethod
@@ -607,7 +810,8 @@ class App:
             return False
         return "traktor.exe" in out.lower()
 
-    def import_job_to_traktor(self, job_id: str, files: list[str] | None = None) -> dict:
+    def import_job_to_traktor(self, job_id: str, files: list[str] | None = None,
+                              allow_existing_mp3: bool = True) -> dict:
         """Add the job's downloaded file(s) to the link's Traktor playlist.
 
         Edits collection.nml (with a backup first).  Refuses while Traktor is
@@ -619,11 +823,22 @@ class App:
             raise KeyError("job not found")
         link = self._find_link(job.get("playlist_id") or "")
         traktor_path = str(link.get("traktor") or "")
-        track = job.get("_track") or {"title": job.get("title") or "",
-                                      "artist": job.get("artist") or ""}
+        track = dict(job.get("_track") or {"title": job.get("title") or "",
+                                           "artist": job.get("artist") or ""})
+        track["_command"] = job.get("command") or ""
         if files is None:
             files = self.find_downloaded_files(link, track, job.get("cwd") or "",
                                                job.get("_before") or set())
+            if not files:
+                files = list(job.get("result_files") or [])
+            if not files and any("already exists" in line.lower()
+                                 for line in (job.get("output") or [])):
+                files = self.find_existing_track_files(link, track, job.get("cwd") or "",
+                                                       local_only=True)
+            # an mp3 is only refused when explicitly asked to (template asks
+            # for lossless); by default the user still wants it in Traktor
+            if files and not allow_existing_mp3:
+                files = [f for f in files if not f.lower().endswith(".mp3")]
         if self.traktor_running():
             raise ValueError("Traktor is open — close Traktor first (it rewrites collection.nml on exit)")
         nml = self.cfg.get("traktor_nml", "")
@@ -710,6 +925,7 @@ class App:
             (track.duration_ms if track else 0) or 0)}
         job["_before"] = self._files_snapshot(cwd) if cwd else set()
         job["_before_collection"] = before
+        job["_result_files"] = self._result_files(job) if cwd else []
         # Only one command runs at a time: start it now if nothing is running,
         # otherwise it waits in the queue (status "queued") until it is its turn.
         self._start_or_queue_locked(job)
@@ -846,6 +1062,14 @@ class App:
                 job["returncode"] = rc
                 job["status"] = "done" if rc == 0 else "failed"
                 job["ended_at"] = time.time()
+            # did this run leave a file behind?  remembered so the panel can
+            # offer to add it to the Traktor playlist
+            try:
+                left = self._files_after(job)
+                with self._lock:
+                    job["result_files"] = left
+            except Exception:  # noqa: BLE001 - never fail the job reader on this
+                pass
         except Exception as exc:  # noqa: BLE001 - keep the job alive
             with self._lock:
                 job["status"] = "failed"
@@ -863,7 +1087,13 @@ class App:
     @staticmethod
     def _job_public(job: dict) -> dict:
         """JSON-friendly view of a job (no process handle)."""
-        return {k: v for k, v in job.items() if not k.startswith("_") and k != "argv"}
+        out = {k: v for k, v in job.items() if not k.startswith("_") and k != "argv"}
+        # the import plan is saved with the job, so the panel still offers
+        # "Add to Traktor" after a reload / server restart
+        plan = job.get("_plan")
+        if plan is not None:
+            out["traktor_import"] = plan
+        return out
 
     def get_job(self, job_id: str) -> dict | None:
         with self._lock:

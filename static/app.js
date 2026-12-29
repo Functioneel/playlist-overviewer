@@ -289,9 +289,11 @@ function jobLabel(job) {
 }
 
 function renderRunPanel() {
-  const jobId = state.activeJob;
   const jobs = state.jobs || [];
-  const job = jobs.find(j => j.id === jobId) || jobs[0] || null;
+  const job = jobs.find(j => j.id === state.activeJob) || jobs[0] || null;
+  // after a reload state.activeJob is empty: adopt the job shown, so the
+  // output (not just the selector) follows the visible job
+  if (job && job.id !== state.activeJob) state.activeJob = job.id;
   const sel = $("#run-job-select");
   sel.innerHTML = jobs.map(j => `<option value="${esc(j.id)}" ${job && j.id === job.id ? "selected" : ""}>${esc(jobLabel(j))}</option>`).join("");
   const dot = $("#run-dot");
@@ -309,7 +311,7 @@ function renderRunPanel() {
   status.textContent = jobStatusText(job);
   status.className = "run-status " + job.status;
   const when = job.started_at ? new Date(job.started_at * 1000).toLocaleTimeString() : "";
-  const line = runningJob();
+  const running = runningJob();
   const queued = queuedJobs();
   const lines = [
     job.title ? `${job.title}${job.artist ? " — " + job.artist : ""}` : "",
@@ -2035,6 +2037,11 @@ async function refreshImportStrip(job) {
     return;
   }
   let plan = importPlanCache.get(job.id);
+  if (!plan && job.traktor_import) {
+    // the server remembers the plan with the job (survives a page reload)
+    plan = job.traktor_import;
+    importPlanCache.set(job.id, plan);
+  }
   if (!plan) {
     try {
       plan = await api("/api/traktor/import", { method: "POST", body: JSON.stringify({ job_id: job.id }) });
@@ -2045,16 +2052,14 @@ async function refreshImportStrip(job) {
     el.hidden = true;
     return;
   }
+  // a plan saved before the import ran is stale after a reload: if the files
+  // are already in the playlist, show them as added
   const n = (plan.added || []).length + (plan.present_in_collection || []).length;
   const already = (plan.already_in_playlist || []).length;
   el.hidden = !(n || already);
   if (el.hidden) return;
-  if (plan.imported) {
-    el.innerHTML = `<span class="ri-ok">✓ Added to Traktor playlist <b>${esc(plan.traktor_playlist || "")}</b>` +
-      (plan.added_count ? ` · new collection entries: ${plan.added_count}` : "") + `</span>`;
-    return;
-  }
   if (!n) {
+    el.hidden = false;
     el.innerHTML = `<span class="ri-hint">Already in Traktor playlist <b>${esc(plan.traktor_playlist || "")}</b>.</span>`;
     return;
   }
