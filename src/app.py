@@ -28,6 +28,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -66,6 +68,18 @@ TRACK_EXTENSIONS = {
 }
 
 
+def _count_folder_children(nodes: list[dict]) -> int:
+    """Set ``count`` (number of playlists, deep) on every folder node."""
+    total = 0
+    for node in nodes:
+        if node.get("type") == "folder":
+            node["count"] = _count_folder_children(node.get("children") or [])
+            total += node["count"]
+        else:
+            total += 1
+    return total
+
+
 # ---------------------------------------------------------------------------
 # config
 # ---------------------------------------------------------------------------
@@ -88,7 +102,23 @@ def default_config() -> dict:
         "playlists": [],
         "sort": {"key": "missing", "dir": "desc"},
         "order": [],
+        "missing_height": DEFAULT_MISSING_HEIGHT,
+        "command": "",
     }
+
+
+# height (px) of the missing-tracks list on the overview cards (all cards use
+# the same height; the user can change it with the drag handle or in Settings)
+DEFAULT_MISSING_HEIGHT = 374
+
+
+def _clamp_missing_height(value: Any) -> int:
+    """Coerce a missing-list height to a sensible pixel value."""
+    try:
+        h = int(round(float(value)))
+    except (TypeError, ValueError):
+        return DEFAULT_MISSING_HEIGHT
+    return max(60, min(4000, h))
 
 
 def load_config(path: str = DEFAULT_CONFIG) -> dict:
@@ -197,11 +227,15 @@ class App:
     def update_config(self, patch: dict) -> dict:
         with self._lock:
             for key in ("traktor_nml", "spotify_client_id", "playlists", "port",
-                        "sort", "order"):
+                        "sort", "order", "command"):
                 if key in patch:
                     self.cfg[key] = patch[key]
+            if "missing_height" in patch:
+                self.cfg["missing_height"] = _clamp_missing_height(patch["missing_height"])
             if isinstance(self.cfg.get("traktor_nml"), str):
                 self.cfg["traktor_nml"] = self.cfg["traktor_nml"].replace("\\", "/")
+            if isinstance(self.cfg.get("command"), str):
+                self.cfg["command"] = self.cfg["command"].strip()
             save_config(self.cfg, self.config_path)
             self.spotify_auth.client_id = self.cfg.get("spotify_client_id", "")
         return self.cfg
@@ -212,6 +246,14 @@ class App:
         with self._lock:
             self.cfg["order"] = [str(o) for o in order if str(o).strip()]
             save_config(self.cfg, self.config_path)
+
+    def missing_height(self) -> int:
+        return _clamp_missing_height(self.cfg.get("missing_height", DEFAULT_MISSING_HEIGHT))
+
+    def set_missing_height(self, height: Any) -> int:
+        self.cfg["missing_height"] = _clamp_missing_height(height)
+        save_config(self.cfg, self.config_path)
+        return self.cfg["missing_height"]
 
     def set_sort(self, key: str, direction: str) -> None:
         self.cfg["sort"] = {"key": key, "dir": direction}
@@ -276,6 +318,120 @@ class App:
             link["merges"] = merges
             save_config(self.cfg, self.config_path)
         return link
+
+    # -- run a command for a missing track -----------------------------------
+    @staticmethod
+    def _most_common_dir(paths: list[str]) -> str:
+        counts: dict[str, int] = {}
+        for p in paths:
+            if not p:
+                continue
+            d = os.path.dirname(os.path.normpath(p.replace("/", os.sep)))
+            if d:
+                counts[d] = counts.get(d, 0) + 1
+        if not counts:
+            return ""
+        return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+    def playlist_file_dir(self, link: dict) -> str:
+        """The folder where the playlist's own files live.
+
+        Uses the most common directory of the files that matched a Spotify
+        track (those are the "other files" of the playlist; existing files
+        win over paths that do not exist).  Falls back to the extras, then to
+        the collection's most common folder, then to the collection.nml folder.
+        """
+        compared = self.compare_link(link)
+        matched = [r.get("traktor") or {} for r in (compared.get("matched_rows") or [])]
+        extras = list(compared.get("extra_rows") or [])
+        matched_ok = [t["path"] for t in matched if t.get("exists") and t.get("path")]
+        matched_any = [t["path"] for t in matched if t.get("path")]
+        extra_ok = [e["path"] for e in extras if e.get("exists") and e.get("path")]
+        extra_any = [e["path"] for e in extras if e.get("path")]
+        for pool in (matched_ok, matched_any, extra_ok, extra_any):
+            d = self._most_common_dir(pool)
+            if d and os.path.isdir(d):
+                return d
+        # last resort: the folder most of the whole collection lives in
+        st = self._state()
+        lib = st.library
+        if lib is not None:
+            d = self._most_common_dir([t.path for t in lib.collection.values() if t.exists])
+            if d:
+                return d
+        nml = self.cfg.get("traktor_nml", "")
+        return os.path.dirname(nml) if nml else ""
+
+    def _command_template(self, link: dict) -> str:
+        tpl = (link.get("command") or self.cfg.get("command") or "").strip()
+        return str(tpl)
+
+    def run_command(self, spotify_id: str, spotify_track_id: str) -> dict:
+        """Launch the configured command for one missing Spotify track.
+
+        The command template comes from the link's ``command`` or the global
+        ``command`` config value.  Placeholders: ``{link}`` (the Spotify track
+        URL), ``{spotify_id}``, ``{title}``, ``{artist}``.  It is started with
+        its working directory set to the folder where the playlist's files
+        live (so relative paths / "download here" land next to the other
+        tracks of the playlist).
+        """
+        link = self._find_link(spotify_id)
+        template = self._command_template(link)
+        if not template:
+            raise ValueError("No command configured (Settings → Missing-track command)")
+        if not spotify_track_id:
+            raise ValueError("missing spotify track id")
+        track = self._find_spotify_track(spotify_id, spotify_track_id)
+        title = (track.title if track else "") or ""
+        artist = (track.artist if track else "") or ""
+        values = {
+            "link": f"https://open.spotify.com/track/{spotify_track_id}",
+            "spotify_id": spotify_track_id,
+            "title": title,
+            "artist": artist,
+        }
+        # split the template like a shell would (keep Windows path backslashes)
+        try:
+            parts = shlex.split(template, posix=False)
+        except ValueError as exc:
+            raise ValueError(f"Bad command template: {exc}") from None
+        argv: list[str] = []
+        for part in parts:
+            if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'":
+                part = part[1:-1]
+            for key, val in values.items():
+                part = part.replace("{" + key + "}", val)
+            argv.append(part)
+        if not argv:
+            raise ValueError("Command is empty")
+        cwd = self.playlist_file_dir(link)
+        if cwd and not os.path.isdir(cwd):
+            cwd = ""
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd or None)
+        except FileNotFoundError:
+            raise ValueError(f"Command not found: {argv[0]}") from None
+        except OSError as exc:
+            raise ValueError(f"Could not run command: {exc}") from None
+        cmdline = subprocess.list2cmdline(argv)
+        return {"ok": True, "pid": proc.pid, "command": cmdline, "argv": argv,
+                "cwd": cwd, "link": values["link"], "spotify_id": spotify_track_id}
+
+    def _find_spotify_track(self, spotify_id: str, spotify_track_id: str):
+        """The SpotifyTrack for an id from the linked playlist snapshot."""
+        try:
+            pl = self.spotify.fetch_playlist(spotify_id, use_cache=True)
+        except SpotifyError:
+            return None
+        for t in pl.tracks:
+            if (t.get("spotify_id") or "") == spotify_track_id:
+                return SpotifyTrack(title=t.get("title") or "", artist=t.get("artist") or "",
+                                    album=t.get("album") or "", isrc=t.get("isrc") or "",
+                                    spotify_id=t.get("spotify_id") or "",
+                                    duration_ms=int(t.get("duration_ms") or 0),
+                                    image=t.get("image") or "")
+        return None
 
     # -- spotify write operations ---------------------------------------------
     def search_tracks(self, query: str, limit: int = 10) -> list[dict]:
@@ -599,9 +755,36 @@ class App:
             "sources": self.sources_info(),
             "sort": self.cfg.get("sort") or {"key": "missing", "dir": "desc"},
             "order": [str(o) for o in (self.cfg.get("order") or [])],
+            "missing_height": self.missing_height(),
         }
 
     # -- metadata for the pickers / settings --------------------------------
+    def traktor_folders(self) -> list[dict[str, Any]]:
+        """The Traktor playlist folder tree (folders -> subfolders -> playlists).
+
+        Traktor's playlist folders are the path parts of ``TraktorPlaylist.folder``
+        (``"DnB / HQ"``): the tree mirrors that hierarchy for the picker.
+        """
+        st = self.refresh()
+        lib = st.library or TraktorLibrary(collection={})
+        root: list[dict] = []
+        folders: dict[tuple[str, ...], dict] = {}
+        for pl in sorted(lib.playlists, key=lambda p: p.display.lower()):
+            parts = tuple(p for p in (pl.folder or "").split(" / ") if p)
+            parent = root
+            for depth in range(len(parts)):
+                key = parts[:depth + 1]
+                node = folders.get(key)
+                if node is None:
+                    node = {"type": "folder", "name": parts[depth], "children": []}
+                    folders[key] = node
+                    parent.append(node)
+                parent = node["children"]
+            parent.append({"type": "playlist", "name": pl.name, "display": pl.display,
+                           "folder": pl.folder, "tracks": len(pl.track_keys)})
+        _count_folder_children(root)
+        return root
+
     def sources_info(self) -> dict[str, Any]:
         st = self.refresh()
         lib = st.library or TraktorLibrary(collection={})
@@ -617,6 +800,9 @@ class App:
                  "tracks": len(pl.track_keys)}
                 for pl in sorted(lib.playlists, key=lambda p: p.display.lower())
             ],
+            "traktor_tree": self.traktor_folders(),
+            "missing_height": self.missing_height(),
+            "command": self.cfg.get("command", "") or "",
             "spotify": self.spotify_auth.status(),
             "spotify_client_id": self.cfg.get("spotify_client_id", ""),
             "redirect_uri": self.redirect_uri(),

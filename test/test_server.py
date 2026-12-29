@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 import urllib.request
@@ -451,6 +452,274 @@ class ServerTests(unittest.TestCase):
     def test_add_track_requires_fields(self):
         status, r = self.post("/api/spotify/add", {"playlist_id": "plA"})
         self.assertEqual(status, 400)
+
+    # -- missing list height (shared, configurable) --------------------------------
+    def test_missing_height_default_and_update(self):
+        status, st = self.get("/api/state")
+        self.assertEqual(st["missing_height"], 374)      # default
+        status, r = self.post("/api/missing_height", {"height": 520})
+        self.assertEqual(status, 200)
+        self.assertEqual(r["missing_height"], 520)
+        _, ov = self.get("/api/overview")
+        self.assertEqual(ov["missing_height"], 520)
+        _, st = self.get("/api/state")
+        self.assertEqual(st["missing_height"], 520)
+        # persisted in config.json
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["missing_height"], 520)
+        # clamps nonsense values
+        _, r = self.post("/api/missing_height", {"height": 5})
+        self.assertEqual(r["missing_height"], 60)
+        _, r = self.post("/api/missing_height", {"height": 999999})
+        self.assertEqual(r["missing_height"], 4000)
+        _, r = self.post("/api/missing_height", {"height": "abc"})
+        self.assertEqual(r["missing_height"], 374)
+
+    def test_missing_height_via_config(self):
+        status, r = self.post("/api/config", {"missing_height": 300})
+        self.assertEqual(status, 200)
+        self.assertEqual(r["config"]["missing_height"], 300)
+        self.assertEqual(r["state"]["missing_height"], 300)
+
+    # -- Traktor folder tree ---------------------------------------------------------
+    def test_state_has_traktor_tree(self):
+        status, st = self.get("/api/state")
+        tree = st["traktor_tree"]
+        types = [(n["type"], n.get("name")) for n in tree]
+        # top-level playlist entries sort by display, folder "Genre" sits between
+        self.assertEqual(types, [("playlist", "Empty"), ("folder", "Genre"),
+                                 ("playlist", "Top rated")])
+        genre = tree[1]
+        self.assertEqual(genre["count"], 2)
+        names = [c.get("name") for c in genre["children"]]
+        self.assertEqual(names, ["Big List", "Tiny"])
+        big = genre["children"][0]
+        self.assertEqual(big["type"], "playlist")
+        self.assertEqual(big["display"], "Genre / Big List")
+        self.assertEqual(big["tracks"], 4)
+
+    # -- run command -------------------------------------------------------------------
+    def test_run_without_command_configured(self):
+        self._authorize()
+        self._link(name="One")
+        status, r = self.post("/api/run", {"playlist_id": "plA", "spotify_id": "sp3"})
+        self.assertEqual(status, 200)
+        self.assertFalse(r["ok"])
+        self.assertIn("No command configured", r["error"])
+
+    def test_run_requires_fields(self):
+        status, _ = self.post("/api/run", {"playlist_id": "plA"})
+        self.assertEqual(status, 400)
+        status, _ = self.post("/api/run", {"spotify_id": "sp3"})
+        self.assertEqual(status, 400)
+
+    def test_run_unknown_link_404(self):
+        self.post("/api/config", {"command": "something.exe {link}"})
+        status, _ = self.post("/api/run", {"playlist_id": "nope", "spotify_id": "sp3"})
+        self.assertEqual(status, 404)
+
+    def test_command_in_config(self):
+        status, r = self.post("/api/config", {"command": "  something.exe {link}  "})
+        self.assertEqual(r["config"]["command"], "something.exe {link}")
+        _, st = self.get("/api/state")
+        self.assertEqual(st["command"], "something.exe {link}")
+
+
+def _nml_for_dir(lib_dir: str, files: list[str], playlists: dict[str, list[str]],
+                 titles: list[str] | None = None) -> str:
+    """Build a small Traktor NML for real files in ``lib_dir``.
+
+    ``playlists`` maps playlist name -> file names from ``files``.
+    """
+    drive, rest = os.path.splitdrive(os.path.abspath(lib_dir))
+    vol = drive or ""                     # e.g. "C:" on Windows, "" on POSIX
+    parts = [p for p in rest.replace("\\", "/").split("/") if p]
+    dir_raw = "/:" + "/:".join(parts) + "/:" if parts else "/:"
+    entries = []
+    for i, name in enumerate(files):
+        title = (titles[i] if titles and i < len(titles) else None) or f"Track {i + 1}"
+        entries.append(
+            f'<ENTRY TITLE="{title}" ARTIST="Artist {i + 1}">'
+            f'<LOCATION DIR="{dir_raw}" FILE="{name}" VOLUME="{vol}" VOLUMEID="x"></LOCATION>'
+            f'<INFO PLAYTIME="200"></INFO></ENTRY>')
+    nodes = []
+    for pname, pfiles in playlists.items():
+        rows = "".join(
+            f'<ENTRY><PRIMARYKEY TYPE="TRACK" KEY="{vol}{dir_raw}{f}"></PRIMARYKEY></ENTRY>'
+            for f in pfiles)
+        nodes.append(
+            f'<NODE TYPE="FOLDER" NAME="{pname}"><SUBNODES COUNT="1">'
+            f'<NODE TYPE="PLAYLIST" NAME="List"><PLAYLIST ENTRIES="{len(pfiles)}" TYPE="LIST" UUID="u-{pname}">'
+            f'{rows}</PLAYLIST></NODE></SUBNODES></NODE>')
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>'
+        '<NML VERSION="20"><HEAD PROGRAM="Traktor Pro 4"></HEAD>'
+        f'<COLLECTION ENTRIES="{len(files)}">{"".join(entries)}</COLLECTION>'
+        '<PLAYLISTS><NODE TYPE="FOLDER" NAME="$ROOT"><SUBNODES COUNT="' + str(len(nodes)) + '">'
+        + "".join(nodes) +
+        '</SUBNODES></NODE></PLAYLISTS></NML>')
+
+
+class RunCommandTests(unittest.TestCase):
+    """The ▶ Run feature: command template, placeholders and working directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="po-run-")
+        self.lib = os.path.join(self.tmp, "lib")
+        os.makedirs(self.lib)
+        self.files = ["01. Alpha.aiff", "02. Beta.mp3", "03. Gamma.mp3", "04. Delta.aiff",
+                      "05. Epsilon.mp3"]
+        for f in self.files:
+            with open(os.path.join(self.lib, f), "wb") as fh:
+                fh.write(b"x")
+        self.nml = os.path.join(self.tmp, "collection.nml")
+        with open(self.nml, "w", encoding="utf-8") as fh:
+            fh.write(_nml_for_dir(self.lib, self.files, {
+                "Big List": self.files[:4],
+                "Tiny": self.files[4:],
+            }))
+        self.cfg_path = os.path.join(self.tmp, "config.json")
+        self._orig_token = app_mod.TOKEN_PATH
+        self._orig_cache = app_mod.CACHE_DIR
+        app_mod.TOKEN_PATH = os.path.join(self.tmp, "token.json")
+        app_mod.CACHE_DIR = os.path.join(self.tmp, "cache")
+        self.app = app_mod.App(self.cfg_path)
+        self.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        self.app.cfg["playlists"] = [{
+            "name": "One", "spotify": {"id": "plA", "name": "One"},
+            "traktor": "Big List / List"}]
+        # write a playlist snapshot for plA into the app's cache dir
+        cache_file = os.path.join(app_mod.CACHE_DIR, "plA.json")
+        os.makedirs(app_mod.CACHE_DIR, exist_ok=True)
+        with open(cache_file, "w", encoding="utf-8") as fh:
+            json.dump({
+                "id": "plA", "name": "One", "owner": "Owner", "total": 3,
+                "tracks": [
+                    {"title": "Alpha", "artist": "Artist 1", "album": "A", "isrc": "",
+                     "spotify_id": "sp1", "duration_ms": 1000, "image": ""},
+                    {"title": "Some Missing Song", "artist": "Artist X", "album": "B",
+                     "isrc": "", "spotify_id": "spMissing", "duration_ms": 1000, "image": ""},
+                ],
+            }, fh)
+
+    def tearDown(self):
+        app_mod.TOKEN_PATH = self._orig_token
+        app_mod.CACHE_DIR = self._orig_cache
+
+    def _command(self, body: str) -> str:
+        """A python one-liner that writes its argv + cwd to marker.json."""
+        code = ("import sys,os,json;open('marker.json','w').write("
+                "json.dumps({'argv':sys.argv[1:],'cwd':os.getcwd()}))")
+        return f'"{sys.executable}" -c "{code}" {body}'
+
+    def _run(self, template: str, spotify_id: str = "spMissing"):
+        self.app.cfg["command"] = template
+        res = self.app.run_command("plA", spotify_id)
+        marker = os.path.join(self.lib, "marker.json")
+        for _ in range(100):
+            if os.path.exists(marker):
+                break
+            time.sleep(0.05)
+        time.sleep(0.15)  # let the writer finish
+        with open(marker, encoding="utf-8") as fh:
+            return res, json.load(fh)
+
+    def test_placeholder_link_and_cwd(self):
+        res, marker = self._run(self._command("{link}"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["link"], "https://open.spotify.com/track/spMissing")
+        self.assertEqual(marker["argv"], ["https://open.spotify.com/track/spMissing"])
+        # started in the folder where the playlist's files live
+        self.assertEqual(os.path.normcase(marker["cwd"]), os.path.normcase(self.lib))
+        self.assertEqual(os.path.normcase(res["cwd"]), os.path.normcase(self.lib))
+
+    def test_placeholders_title_artist_id(self):
+        res, marker = self._run(self._command("{spotify_id}|{title}|{artist}|{link}"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(marker["argv"], [
+            "spMissing|Some Missing Song|Artist X|https://open.spotify.com/track/spMissing"])
+
+    def test_quoted_command_path_with_spaces(self):
+        # a path with spaces (the python exe path may contain spaces) stays one arg
+        res, marker = self._run(self._command("x"))
+        self.assertTrue(res["ok"])
+        self.assertEqual(marker["argv"], ["x"])
+
+    def test_missing_exe_reports_error(self):
+        self.app.cfg["command"] = "definitely-not-a-real-exe-xyz.exe {link}"
+        with self.assertRaises(ValueError) as ctx:
+            self.app.run_command("plA", "spMissing")
+        self.assertIn("not found", str(ctx.exception).lower())
+
+    def test_no_command_raises(self):
+        self.app.cfg["command"] = ""
+        with self.assertRaises(ValueError):
+            self.app.run_command("plA", "spMissing")
+
+    def test_playlist_file_dir(self):
+        link = self.app.cfg["playlists"][0]
+        self.assertEqual(os.path.normcase(self.app.playlist_file_dir(link)),
+                         os.path.normcase(self.lib))
+
+    def test_matched_files_dir_wins_over_extras(self):
+        # the playlist's own (matched) files live in lib; its extras in "other"
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other, exist_ok=True)
+        self.app.compare_link = lambda link: {
+            "matched_rows": [{"traktor": {"path": os.path.join(self.lib, "01. Alpha.aiff"),
+                                          "exists": True}}],
+            "extra_rows": [{"path": os.path.join(other, f"x{i}.mp3"), "exists": True}
+                           for i in range(5)],
+        }
+        link = {"spotify": {"id": "plA"}}
+        self.assertEqual(os.path.normcase(self.app.playlist_file_dir(link)),
+                         os.path.normcase(self.lib))
+
+    def test_playlist_file_dir_falls_back_to_extras(self):
+        other = os.path.join(self.tmp, "other2")
+        os.makedirs(other, exist_ok=True)
+        self.app.compare_link = lambda link: {
+            "matched_rows": [],
+            "extra_rows": [{"path": os.path.join(other, "y.mp3"), "exists": True}],
+        }
+        link = {"spotify": {"id": "plA"}}
+        self.assertEqual(os.path.normcase(self.app.playlist_file_dir(link)),
+                         os.path.normcase(other))
+
+    def test_most_common_dir(self):
+        from app import App
+        self.assertEqual(App._most_common_dir([]), "")
+        a = os.path.join(self.tmp, "a")
+        b = os.path.join(self.tmp, "b")
+        paths = [os.path.join(a, "1.mp3"), os.path.join(a, "2.mp3"), os.path.join(b, "3.mp3")]
+        self.assertEqual(os.path.normcase(App._most_common_dir(paths)), os.path.normcase(a))
+        # a tie picks deterministically (the lexicographically greater path)
+        self.assertEqual(os.path.normcase(App._most_common_dir([os.path.join(b, "1.mp3"), os.path.join(a, "2.mp3")])),
+                         os.path.normcase(b))
+
+    def test_http_run_endpoint(self):
+        httpd = server_mod.make_server(0, self.cfg_path)
+        # use the same App state (config + cache dirs are module-level paths)
+        httpd.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        httpd.app.cfg["playlists"] = self.app.cfg["playlists"]
+        httpd.app.cfg["command"] = self._command("{link}")
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/run",
+                data=json.dumps({"playlist_id": "plA", "spotify_id": "spMissing"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with _local_open(req) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["link"], "https://open.spotify.com/track/spMissing")
+            self.assertIn("argv", res)
+            self.assertTrue(res["pid"] > 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

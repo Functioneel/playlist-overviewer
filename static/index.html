@@ -42,6 +42,11 @@
         <select id="sort-key" class="select tool-select" title="Sort playlists"></select>
         <button class="btn ghost small" id="sort-dir" title="Toggle sort direction">↓</button>
       </div>
+      <div class="toolbar-group">
+        <span class="toolbar-label" title="Height of every missing-tracks list on the cards (also drag a list's bottom edge)">List height</span>
+        <input type="number" id="miss-height" class="select tool-num" min="60" max="4000" step="10" value="374" title="Height in pixels of the missing-tracks list on every card">
+        <span class="toolbar-unit">px</span>
+      </div>
       <div class="toolbar-hint" id="own-order-hint" hidden>Use ↑ / ↓ on a card to change your own order.</div>
     </section>
 
@@ -80,6 +85,20 @@
             </small>
             <small class="hint" id="spotify-hint"></small>
           </div>
+        </div>
+
+        <div class="field wide cmd-field">
+          <span>Missing-track command (run per missing track)</span>
+          <div class="input-row">
+            <input type="text" id="set-command" spellcheck="false" placeholder="e.g. something.exe {link}">
+            <button class="btn ghost small" id="btn-save-command">Save</button>
+          </div>
+          <small class="hint">
+            Runs when you press <b>▶ Run</b> on a missing track. Placeholders: <code>{link}</code>
+            (Spotify track URL), <code>{spotify_id}</code>, <code>{title}</code>, <code>{artist}</code>.
+            Starts in the folder where the playlist's own files live (so downloads land next to them).
+            Test: <code>something.exe {link}</code> · <code>ffplay {link}</code> · <code>cmd /c echo {link}</code>
+          </small>
         </div>
       </div>
     </section>
@@ -141,8 +160,8 @@
           </div>
           <div class="link-col">
             <div class="col-title">Traktor playlist</div>
-            <input type="text" id="link-traktor-filter" placeholder="Filter playlists…">
-            <select id="link-traktor" class="select" size="16"></select>
+            <input type="text" id="link-traktor-filter" placeholder="Filter playlists and folders…">
+            <div class="sp-tree" id="link-traktor-tree" role="listbox" aria-label="Traktor playlists"></div>
           </div>
         </div>
         <div class="link-hint" id="link-hint">Pick a Spotify playlist on the left and the Traktor playlist that should mirror it on the right.</div>

@@ -225,6 +225,18 @@ main { max-width: 1320px; margin: 0 auto; padding: 26px 28px 70px; }
 .miss-title { font-size: 13px; color: var(--text); font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .miss-artist { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .miss-num { color: var(--faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+/* the ▶ run button on a missing row (card list: shown on hover; detail: always) */
+.miss-run {
+  flex-shrink: 0; border: 1px solid var(--line-soft); background: var(--panel-2); color: var(--muted);
+  border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; line-height: 1.5;
+  opacity: 0; transition: opacity .1s, color .1s, border-color .1s;
+}
+.miss-row:hover .miss-run, .miss-run:focus-visible { opacity: 1; }
+.miss-run:hover { color: var(--accent); border-color: var(--accent); }
+.miss-run.running { opacity: 1; color: var(--amber); }
+.detail-miss-list .miss-run { opacity: 1; }
+.run-btn { margin-right: 2px; }
+.run-btn:hover { color: var(--accent); }
 .miss-more {
   margin-top: 5px; background: none; border: none; color: var(--accent); cursor: pointer;
   font-size: 12.5px; padding: 4px 6px; border-radius: 6px;
@@ -239,8 +251,10 @@ main { max-width: 1320px; margin: 0 auto; padding: 26px 28px 70px; }
   background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--radius);
 }
 .toolbar-group { display: flex; align-items: center; gap: 7px; }
-.toolbar-label { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }
+.toolbar-label { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; white-space: nowrap; }
 .tool-select { width: auto; min-width: 170px; padding: 6px 9px; font-size: 13px; }
+.tool-num { width: 86px; min-width: 0; padding: 6px 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.toolbar-unit { color: var(--faint); font-size: 12px; }
 .toolbar-hint { color: var(--accent); font-size: 12.5px; margin-left: auto; }
 .move-btns { display: inline-flex; gap: 4px; }
 .move-btns .btn { padding: 3px 8px; font-size: 13px; }

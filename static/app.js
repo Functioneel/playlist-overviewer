@@ -16,6 +16,8 @@ let state = {
   spotifyFolders: null, // { ok, tree, pinned, error, summary } from /api/spotify/folders
   tree: null,            // open folders in the Spotify playlist picker: id -> true
   treeSelected: "",
+  ttree: null,           // open folders in the Traktor playlist picker: "DnB / HQ" -> true
+  traktorSelected: "",   // display path of the picked Traktor playlist
 };
 
 /* sort options for the overview; own = saved order (config.order) */
@@ -149,17 +151,61 @@ function missingRow(m, openKey) {
   const thumb = img
     ? `<img class="miss-thumb" src="${esc(img)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`
     : `<span class="miss-thumb ph" aria-hidden="true"></span>`;
+  const runBtn = sp.spotify_id && openKey
+    ? `<button class="miss-run" data-run="${esc(sp.spotify_id)}" data-run-link="${esc(openKey)}" title="${esc(commandLabel())}">▶</button>`
+    : "";
   return `<div class="miss-row" title="${esc(sp.artist || "")} – ${esc(sp.title || "")}" ${openKey ? `data-open="${esc(openKey)}"` : ""}>
       ${thumb}
       <div class="miss-text">
         <div class="miss-title">${esc(sp.title || "")}</div>
         <div class="miss-artist">${esc(sp.artist || "")}</div>
       </div>
+      ${runBtn}
     </div>`;
 }
 
-/* ---- per-link persisted UI state (missing list collapsed / height) ---- */
-const DEFAULT_MISS_HEIGHT = 8 * 46 + 6;   // ~8 rows of 46px
+/* tooltip for the run buttons: shows the configured command or a hint */
+function commandLabel() {
+  const cmd = (state.sources && state.sources.command) || "";
+  return cmd ? "Run: " + cmd : "Run command for this track (configure it in Settings)";
+}
+
+/* run the configured command for a missing track (link + track id) */
+async function runTrackCommand(linkKeyValue, spotifyId, btn) {
+  const cmd = (state.sources && state.sources.command) || "";
+  if (!cmd) {
+    toast("No command configured — set it in Settings → Missing-track command", true);
+    const el = $("#set-command");
+    if (el) { $("#settings").scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.classList.add("running"); }
+  try {
+    const res = await api("/api/run", { method: "POST", body: JSON.stringify({
+      playlist_id: linkKeyValue, spotify_id: spotifyId,
+    }) });
+    if (!res.ok) {
+      toast(res.error || "Could not run the command", true);
+    } else {
+      toast(`Started: ${res.command}` + (res.cwd ? `  (in ${res.cwd})` : ""), false);
+    }
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.classList.remove("running"); }
+  }
+}
+
+/* ---- missing list UI state: one shared, configurable height + per-link
+   collapse state (localStorage) ---- */
+const DEFAULT_MISS_HEIGHT = 374;          // ~8 rows of 46px
+const MIN_MISS_HEIGHT = 60;
+const MAX_MISS_HEIGHT = 4000;
+
+function missingHeight() {
+  const h = Number(state.sources && state.sources.missing_height);
+  return Number.isFinite(h) ? Math.max(MIN_MISS_HEIGHT, Math.min(MAX_MISS_HEIGHT, Math.round(h))) : DEFAULT_MISS_HEIGHT;
+}
 
 function missingUiKey(key) { return "po.missing." + key; }
 function missingUiGet(key) {
@@ -174,20 +220,21 @@ function missingUiSet(key, patch) {
   try { localStorage.setItem(missingUiKey(key), JSON.stringify(cur)); } catch (e) { /* ignore */ }
 }
 
-/* the small overview of the missing tracks: a collapsible, resizable list
-   with thumbnails (state remembered per playlist in localStorage) */
+/* the small overview of the missing tracks: a collapsible list with
+   thumbnails.  Every card uses the same (configurable) height; the height is
+   changed by dragging any list's bottom edge or with the toolbar input. */
 function previewMissing(l) {
   if (!l.missing_rows.length) return "";
   const key = linkKey(l);
   const ui = missingUiGet(key);
   const collapsed = !!ui.collapsed;
-  const height = Number(ui.height) > 40 ? Number(ui.height) : DEFAULT_MISS_HEIGHT;
+  const height = missingHeight();
   const rows = l.missing_rows.map(m => missingRow(m, key)).join("");
   return `<div class="card-missing-preview${collapsed ? " collapsed" : ""}" data-preview="${esc(key)}">
       <div class="cm-head" data-preview-toggle="${esc(key)}" title="${collapsed ? "Show" : "Collapse"} missing tracks">
         <span class="cm-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
         <span class="cm-title">Missing from Traktor (${l.missing})</span>
-        <span class="cm-hint">${collapsed ? `${l.missing} hidden — click to expand` : "drag the bottom edge to resize"}</span>
+        <span class="cm-hint">${collapsed ? `${l.missing} hidden — click to expand` : `drag the bottom edge to resize (all cards: ${height}px)`}</span>
       </div>
       <div class="miss-list cm-body" data-preview-body="${esc(key)}" style="height:${height}px">${rows}</div>
     </div>`;
@@ -223,6 +270,8 @@ function renderToolbar(ov) {
   dirBtn.disabled = false;
   dirBtn.title = "Sort direction (currently " + (state.sort.dir === "asc" ? "ascending" : "descending") + ")";
   $("#own-order-hint").hidden = !own;
+  const hInput = $("#miss-height");
+  if (hInput && document.activeElement !== hInput) hInput.value = missingHeight();
 }
 
 async function saveSort() {
@@ -355,7 +404,7 @@ function renderCards(ov) {
   cards.querySelectorAll(".card").forEach(card => wirePreview(card));
 }
 
-/* wire the missing preview of one card: collapse toggle + remember height */
+/* wire the missing preview of one card: collapse toggle + shared height */
 function wirePreview(card) {
   const key = card.dataset.key;
   const head = card.querySelector("[data-preview-toggle]");
@@ -372,24 +421,56 @@ function wirePreview(card) {
       }
     });
   }
+  // ▶ run buttons on the missing rows (re-wired whenever the preview is re-rendered)
+  card.querySelectorAll(".card-missing-preview [data-run]").forEach(btn => {
+    if (btn.dataset.runWired) return;
+    btn.dataset.runWired = "1";
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      runTrackCommand(btn.dataset.runLink, btn.dataset.run, btn);
+    });
+  });
   const body = card.querySelector("[data-preview-body]");
   if (!body || body.dataset.wired) return;
   body.dataset.wired = "1";
   let timer = null;
   const save = () => {
     const h = Math.round(body.getBoundingClientRect().height);
-    if (h > 40) missingUiSet(key, { height: h, collapsed: false });
+    if (h >= MIN_MISS_HEIGHT) {
+      setMissingHeight(h);           // applies to every card + persists
+    }
   };
   // a ResizeObserver fires when the user drags the native resize handle
   if (window.ResizeObserver) {
     const ro = new ResizeObserver(() => {
       clearTimeout(timer);
-      timer = setTimeout(save, 150);
+      timer = setTimeout(save, 200);
     });
     ro.observe(body);
   } else {
     body.addEventListener("mouseup", save);
   }
+}
+
+/* change the shared missing-list height: update all cards + persist in config */
+let missingHeightSave = null;
+function setMissingHeight(height, persist = true) {
+  const h = Math.max(MIN_MISS_HEIGHT, Math.min(MAX_MISS_HEIGHT, Math.round(Number(height) || DEFAULT_MISS_HEIGHT)));
+  if (state.sources) state.sources.missing_height = h;
+  $$(".cm-body").forEach(el => { el.style.height = h + "px"; });
+  $$(".cm-hint").forEach(el => {
+    const card = el.closest(".card-missing-preview");
+    if (card && !card.classList.contains("collapsed")) el.textContent = `drag the bottom edge to resize (all cards: ${h}px)`;
+  });
+  const input = $("#miss-height");
+  if (input && document.activeElement !== input) input.value = h;
+  if (!persist) return;
+  clearTimeout(missingHeightSave);
+  missingHeightSave = setTimeout(async () => {
+    try {
+      await api("/api/missing_height", { method: "POST", body: JSON.stringify({ height: h }) });
+    } catch (e) { toast(e.message, true); }
+  }, 250);
 }
 
 async function refreshOneSpotify(id, btn) {
@@ -478,6 +559,9 @@ function renderDetailTab(name) {
       html += `<div class="miss-list detail-miss-list">` +
         missing.map(m => {
           const sp = m.spotify || {};
+          const runBtn = sp.spotify_id
+            ? `<button class="btn ghost small run-btn" data-missing="run" data-run-id="${esc(sp.spotify_id)}" title="${esc(commandLabel())}">▶ Run</button>`
+            : "";
           return `<div class="miss-row static" data-missing-id="${esc(sp.spotify_id || "")}">
             ${spThumb(sp, "miss-thumb")}
             <div class="miss-text">
@@ -485,6 +569,7 @@ function renderDetailTab(name) {
               <div class="miss-artist">${esc(sp.artist || "")}${sp.album ? ` · ${esc(sp.album)}` : ""}</div>
             </div>
             <div class="miss-num">#${m.index}</div>
+            ${runBtn}
             <button class="btn ghost small" data-missing="ignore" title="Ignore this track — it is no longer counted as missing">Ignore</button>
           </div>`;
         }).join("") + `</div>`;
@@ -511,6 +596,7 @@ function renderDetailTab(name) {
         const row = btn.closest(".miss-row");
         const spId = row && row.dataset.missingId;
         if (!spId) return;
+        if (btn.dataset.missing === "run") { runTrackCommand(key, spId, btn); return; }
         doIgnoreMissing(link, spId, btn.dataset.missing === "ignore");
       });
     });
@@ -1201,6 +1287,8 @@ function openLinkModal(link) {
   linkState = { editingIndex: null, spotifyId: "", spotifyName: "", trackCount: null };
   state.tree = {};
   state.treeSelected = "";
+  state.ttree = {};
+  state.traktorSelected = "";
   const ov = state.overview;
   if (link) {
     const idx = ov.links.findIndex(l => linkKey(l) === linkKey(link));
@@ -1289,21 +1377,113 @@ function setSpotifyStatus() {
   }
 }
 
+/* --- Traktor playlist picker: the collection.nml folder tree --- */
+
+function traktorTreeFolderCount(node) {
+  let n = 0;
+  for (const ch of node.children || []) n += ch.type === "folder" ? traktorTreeFolderCount(ch) : 1;
+  return n;
+}
+
+function traktorTreeHasPlaylist(node, q) {
+  if (node.type !== "folder") return !q || (node.display || node.name || "").toLowerCase().includes(q);
+  return (node.children || []).some(c => traktorTreeHasPlaylist(c, q));
+}
+
+function openTraktorFolderPaths(nodes, display, prefix) {
+  // open the folders on the path to the selected playlist
+  for (const n of nodes) {
+    if (n.type !== "folder") continue;
+    const path = prefix ? prefix + " / " + n.name : n.name;
+    if (display && display.startsWith(path + " / ")) state.ttree[path] = true;
+    openTraktorFolderPaths(n.children || [], display, path);
+  }
+}
+
+function traktorPlaylistRow(p) {
+  const sel = p.display === state.traktorSelected;
+  return `<div class="sp-item${sel ? " sel" : ""}" role="option" data-tr-display="${esc(p.display)}" data-tr-name="${esc(p.name || p.display)}" data-tr-tracks="${p.tracks || 0}">
+      <span class="sp-ic">♪</span>
+      <span class="sp-name" title="${esc(p.display)}">${esc(p.name || p.display)}</span>
+      <span class="sp-meta">${p.tracks || 0} tracks</span>
+    </div>`;
+}
+
+function traktorFolderHtml(node, depth, path) {
+  const open = !!state.ttree[path];
+  const count = traktorTreeFolderCount(node);
+  let h = `<div class="sp-folder" data-tr-folder="${esc(path)}" style="--depth:${depth}">
+      <div class="sp-folder-head" data-tr-toggle="${esc(path)}">
+        <span class="sp-caret">${open ? "▾" : "▸"}</span>
+        <span class="sp-folder-name">${esc(node.name)}</span>
+        <span class="sp-meta">${count} playlist${count === 1 ? "" : "s"}</span>
+      </div>`;
+  if (open) {
+    h += `<div class="sp-folder-children">`;
+    for (const ch of node.children || []) {
+      if (ch.type === "folder") h += traktorFolderHtml(ch, depth + 1, path + " / " + ch.name);
+      else h += traktorPlaylistRow(ch);
+    }
+    h += `</div>`;
+  }
+  return h + `</div>`;
+}
+
+function renderTraktorTree() {
+  const box = $("#link-traktor-tree");
+  if (!box) return;
+  const tree = (state.sources && state.sources.traktor_tree) || [];
+  const q = ($("#link-traktor-filter").value || "").trim().toLowerCase();
+  if (!tree.length) {
+    box.innerHTML = `<div class="sp-empty">No Traktor playlists loaded (check collection.nml in Settings).</div>`;
+    return;
+  }
+  if (q) {
+    const flat = (state.sources && state.sources.playlists) || [];
+    const matches = flat.filter(p => p.display.toLowerCase().includes(q));
+    box.innerHTML = matches.length
+      ? matches.map(p => traktorPlaylistRow({ display: p.display, name: p.name, tracks: p.tracks })).join("")
+      : `<div class="sp-empty">No playlists match “${esc(q)}”.</div>`;
+  } else {
+    const html = [];
+    for (const node of tree) {
+      if (node.type === "folder") html.push(traktorFolderHtml(node, 0, node.name));
+      else html.push(traktorPlaylistRow(node));
+    }
+    box.innerHTML = html.join("");
+  }
+  box.querySelectorAll("[data-tr-toggle]").forEach(el => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const path = el.dataset.trToggle;
+      state.ttree[path] = !state.ttree[path];
+      renderTraktorTree();
+    });
+  });
+  box.querySelectorAll(".sp-item").forEach(el => {
+    el.addEventListener("click", () => {
+      state.traktorSelected = el.dataset.trDisplay;
+      state.traktorName = el.dataset.trName;
+      renderTraktorTree();
+      updateLinkHint();
+    });
+  });
+}
+
+/* kept for the link dialog when it is opened editing an existing link */
 function renderTraktorOptions(selected) {
-  const pls = (state.sources && state.sources.playlists) || [];
-  const filter = ($("#link-traktor-filter").value || "").trim().toLowerCase();
-  const sel = $("#link-traktor");
-  const prev = selected != null ? selected : sel.value;
-  const opts = pls.filter(p => !filter || p.display.toLowerCase().includes(filter));
-  sel.innerHTML = opts.map(p =>
-    `<option value="${esc(p.display)}" ${p.display === prev ? "selected" : ""}>${esc(p.display)}  —  ${p.tracks} tracks</option>`).join("");
-  if (prev && opts.some(p => p.display === prev)) sel.value = prev;
+  if (selected != null) {
+    state.traktorSelected = selected;
+    if (!state.ttree) state.ttree = {};
+    openTraktorFolderPaths((state.sources && state.sources.traktor_tree) || [], selected, "");
+  }
+  renderTraktorTree();
 }
 
 function updateLinkHint() {
   const hint = $("#link-hint");
   const sp = linkState.spotifyId;
-  const tr = $("#link-traktor").value;
+  const tr = state.traktorSelected || "";
   if (!sp) { hint.className = "link-hint warn"; hint.textContent = "Pick a Spotify playlist on the left."; return; }
   if (!tr) { hint.className = "link-hint warn"; hint.textContent = "Pick the Traktor playlist that should mirror it."; return; }
   hint.className = "link-hint";
@@ -1311,7 +1491,7 @@ function updateLinkHint() {
 }
 
 async function saveLink() {
-  const tr = $("#link-traktor").value;
+  const tr = state.traktorSelected || "";
   const spId = linkState.spotifyId || parsePlaylistId($("#link-spotify-url").value);
   if (!spId) { toast("Pick a Spotify playlist (or paste its link)", true); return; }
   if (!tr) { toast("Pick a Traktor playlist", true); return; }
@@ -1366,7 +1546,24 @@ function renderSettings() {
     status.textContent = `${st.collection_tracks} tracks in collection · ${st.collection_missing} missing files on disk`;
     status.style.color = "var(--faint)";
   }
+  const cmdInput = $("#set-command");
+  if (cmdInput && document.activeElement !== cmdInput) cmdInput.value = st.command || "";
   renderSpotifyState();
+}
+
+async function saveCommand() {
+  const cmd = $("#set-command").value.trim();
+  try {
+    const res = await api("/api/config", { method: "POST", body: JSON.stringify({ command: cmd }) });
+    state.sources.command = res.config.command || "";
+    state.sources = res.state;
+    state.config = res.config;
+    renderSettings();
+    renderCards(state.overview);
+    toast(cmd ? "Command saved" : "Command cleared");
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 async function saveNml() {
@@ -1483,6 +1680,7 @@ function applySortFromOverview() {
 function render() {
   if (!state.overview || !state.sources) return;
   if (!state._sortApplied) { applySortFromOverview(); state._sortApplied = true; }
+  if (state.overview.missing_height != null) state.sources.missing_height = state.overview.missing_height;
   renderSummary(state.overview);
   renderToolbar(state.overview);
   renderCards(state.overview);
@@ -1521,6 +1719,9 @@ function wire() {
   // sort toolbar
   $("#sort-key").addEventListener("change", onSortKeyChange);
   $("#sort-dir").addEventListener("click", toggleSortDir);
+  $("#miss-height").addEventListener("change", () => {
+    setMissingHeight($("#miss-height").value);
+  });
 
   // search / add-to-spotify modal
   $("#search-close").addEventListener("click", closeSearchModal);
@@ -1549,12 +1750,9 @@ function wire() {
   $("#link-spotify-filter").addEventListener("input", () => {
     if (state.spotifyFolders) renderSpotifyTree();
   });
-  $("#link-traktor").addEventListener("change", updateLinkHint);
   $("#link-traktor-filter").addEventListener("input", () => {
-    const current = $("#link-traktor").value;
-    renderTraktorOptions(current);
+    renderTraktorTree();
   });
-  $("#link-traktor").addEventListener("change", updateLinkHint);
   $("#link-spotify-url").addEventListener("keydown", e => { if (e.key === "Enter") loadPlaylistFromInput(); });
   $("#btn-load-playlist").addEventListener("click", loadPlaylistFromInput);
   $("#btn-reload-playlists").addEventListener("click", async () => {
@@ -1572,8 +1770,10 @@ function wire() {
     renderDetailTab(t.dataset.tab);
   }));
 
-  $("#btn-save-settings").addEventListener("click", () => { saveNml(); saveClientId(); });
+  $("#btn-save-settings").addEventListener("click", () => { saveNml(); saveClientId(); saveCommand(); });
   $("#set-nml").addEventListener("keydown", e => { if (e.key === "Enter") saveNml(); });
+  $("#btn-save-command").addEventListener("click", saveCommand);
+  $("#set-command").addEventListener("keydown", e => { if (e.key === "Enter") saveCommand(); });
 
   $$("[data-browse]").forEach(b => b.addEventListener("click", () => openBrowse(b.dataset.browse)));
   $("#browse-close").addEventListener("click", closeBrowse);
@@ -1587,7 +1787,6 @@ function wire() {
       else if (!$("#link-overlay").hidden) closeLinkModal();
       else if (!$("#search-overlay").hidden) closeSearchModal();
       else if (!$("#merge-overlay").hidden) closeMergeModal();
-      else if (!$("#folder-overlay").hidden) closeFolderManager();
       else if (!$("#detail-overlay").hidden) closeDetail();
     }
   });

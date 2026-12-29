@@ -167,6 +167,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._save_order(body)
             elif path == "/api/sort":
                 self._save_sort(body)
+            elif path == "/api/missing_height":
+                self._save_missing_height(body)
+            elif path == "/api/run":
+                self._run_command(body)
             else:
                 self._error("unknown endpoint", 404)
         except SpotifyError as exc:
@@ -346,6 +350,26 @@ class Handler(BaseHTTPRequestHandler):
         self.app.set_sort(key, direction)
         self._json({"ok": True, "sort": self.app.cfg.get("sort")})
 
+    def _save_missing_height(self, body: dict):
+        height = self.app.set_missing_height(body.get("height"))
+        self._json({"ok": True, "missing_height": height})
+
+    def _run_command(self, body: dict):
+        playlist_id = str(body.get("playlist_id") or "")
+        spotify_track_id = str(body.get("spotify_id") or "")
+        if not playlist_id or not spotify_track_id:
+            self._error("playlist_id and spotify_id are required")
+            return
+        try:
+            res = self.app.run_command(playlist_id, spotify_track_id)
+        except KeyError as exc:
+            self._error(str(exc), 404)
+            return
+        except ValueError as exc:
+            self._json({"ok": False, "error": str(exc)})
+            return
+        self._json(res)
+
     def _spotify_auth_start(self):
         redirect_uri = self.app.redirect_uri()
         url = self.app.spotify_auth.start(redirect_uri)
@@ -387,10 +411,10 @@ class Handler(BaseHTTPRequestHandler):
             "spotify": {"id": sp_id, "name": str(sp.get("name") or "")},
             "traktor": str(link.get("traktor") or ""),
         }
-        # keep manual decisions (merges / ignored extras / ignored missing) when re-saving
+        # keep manual decisions (merges / ignored extras / ignored missing / command)
         for existing in pls:
             if self.app.link_key(existing) == sp_id:
-                for keep in ("merges", "ignored_extras", "ignored_missing"):
+                for keep in ("merges", "ignored_extras", "ignored_missing", "command"):
                     if existing.get(keep):
                         new_link[keep] = existing[keep]
                 break

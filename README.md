@@ -67,8 +67,10 @@ Click **Link a playlist**:
   library tree, then any playlists that are not in a folder. Click a folder
   to expand it, type in the filter box to search, or **paste a Spotify
   playlist link/ID** and click **Load** (works for any public playlist too).
-* **Traktor playlist** — pick from the flattened `folder / name` tree of the
-  loaded `collection.nml` (filter box included).
+* **Traktor playlist** - a tree of the loaded `collection.nml`'s playlist
+  folders (collapsible, with playlist counts; a folder holds its playlists
+  and sub-folders), a filter box, and the top-level playlists.  The selected
+  playlist's folders open automatically when editing a link.
 * Optionally give it a display name, then **Link & compare**.
 
 Each link is saved in `config.json`:
@@ -95,12 +97,15 @@ replaces the old link (its manual merges/ignores are kept).
   playlist (the Traktor playlist's own entries are the search space).
 * **Missing** — Spotify tracks with no match in that Traktor playlist: the
   tracks you still have to get.  The cards show them as a list with album
-  thumbnails: click the header to **collapse** it, drag the bottom edge to
-  **resize** it (both remembered per playlist), click a track for the full
-  detail view.  In **View tracks → Missing** every track has an **Ignore**
-  button: an ignored track is no longer counted as missing and no longer
-  hurts the coverage percentage (un-ignore it from the “Ignored missing”
-  section below the list).
+  thumbnails: click the header to **collapse** it (remembered per playlist),
+  click a track for the full detail view.  Every card's list has the **same
+  height**, set with the **List height** box in the toolbar or by dragging
+  any list's bottom edge (all lists follow; saved in `config.json` as
+  `missing_height`).  In **View tracks → Missing** every track has a
+  **▶ Run** button (see "Running a command for a missing track") and an
+  **Ignore** button: an ignored track is no longer counted as missing and no
+  longer hurts the coverage percentage (un-ignore it from the "Ignored
+  missing" section below the list).
 * **Extra in Traktor** — tracks in the playlist that are not in the Spotify
   playlist.  Each can be ignored, merged or added to Spotify (see below).
 * **Ignored** — extras you marked as fine; they are no longer counted.
@@ -153,6 +158,14 @@ or extra API call is needed.
 * `GET /api/spotify/folders` returns the parsed tree + pinned uris; the ⟳
   button in the dialog re-reads it.
 
+### Traktor folders in the link picker
+
+The Traktor playlist picker on the right side of the dialog uses the same
+folder tree: the `collection.nml` playlist tree (the `folder / subfolder`
+path parts become collapsible folders with playlist counts, the top-level
+playlists are listed too; the filter box searches all playlists).  The tree
+is included in `GET /api/state` as `traktor_tree`.
+
 ## Ignoring missing tracks
 
 In **View tracks → Missing**, each missing Spotify track has an **Ignore**
@@ -160,6 +173,27 @@ button.  Ignored tracks move to the “Ignored missing” section (with
 **Un-ignore**) and are not counted as missing; they are also left out of the
 coverage denominator.  Stored per link in `config.json` as
 `"ignored_missing": ["<spotify track id>", ...]`.
+
+## Running a command for a missing track
+
+Each missing track has a **▶ Run** button (on the detail Missing tab and, on
+hover, on the card's missing list).  It runs the command configured in
+**Settings → Missing-track command**, with these placeholders:
+
+| Placeholder | Value |
+|---|---|
+| `{link}` | the Spotify track URL: `https://open.spotify.com/track/<id>` |
+| `{spotify_id}` | the Spotify track id |
+| `{title}` / `{artist}` | the track's title / artist |
+
+Example: `something.exe {link}` (quote paths that contain spaces).
+
+The command is started in the **folder where the playlist's own files
+live** — the most common directory of the playlist's matched Traktor files
+(the files on disk win).  So a downloader that writes to its working
+directory lands next to the other files of that playlist.  The command
+template is stored in `config.json` as `"command"` (a link may override it
+with its own `"command"`).
 
 ## Extras: ignore, merge, add to Spotify
 
@@ -193,7 +227,9 @@ These choices are stored on the link in `config.json`
 | *card* → Edit link | Change the Traktor playlist or display name of a link. |
 | *card* → Unlink | Remove the link from `config.json`. |
 | *card* → ↑ / ↓ | Shown in **Own order** mode: move the playlist. |
-| *card* → missing header | Collapse / expand the missing-tracks list (drag its bottom edge to resize). |
+| *card* → missing header | Collapse / expand the missing-tracks list (drag its bottom edge to resize every list). |
+| *card* → ▶ (on a missing track) | Run the configured command for that track, in the playlist's file folder. |
+| *toolbar* → List height | Height in px of every missing list on the cards. |
 
 Spotify API responses are cached per playlist in `cache/spotify/<id>.json`, so
 the overview works without hitting the API (and offline) until you click
@@ -217,13 +253,16 @@ cache/spotify/          tokens and per-playlist snapshots (ignored by git)
 ### API reference (if you want to script it)
 
 ```
-GET  /api/overview                 comparison for all links + summary + sort/order
-GET  /api/state                    collection + Spotify connection + playlist lists
-POST /api/config                   {traktor_nml?, spotify_client_id?, playlists?, port?}
+GET  /api/overview                 comparison for all links + summary + sort/order + missing_height
+GET  /api/state                    collection + Spotify connection + playlist lists + traktor_tree
+POST /api/config                   {traktor_nml?, spotify_client_id?, playlists?, port?,
+                                    command?, missing_height?}
 POST /api/links                    {link: {name, spotify:{id}, traktor}}  /  {link, replace_index}
 POST /api/links/delete             {key: <spotify id>}
 POST /api/order                    {order: [<spotify id>, ...]}       own order
 POST /api/sort                     {key, dir}                         sort option
+POST /api/missing_height           {height}  shared height (px) of all missing lists
+POST /api/run                      {playlist_id, spotify_id}  run the command for a missing track
 POST /api/extras/ignore            {playlist_id, traktor_key, ignore: true|false}
 POST /api/extras/ignore_missing    {playlist_id, spotify_id, ignore: true|false}
 POST /api/extras/merge             {playlist_id, traktor_key, spotify_id|null}
