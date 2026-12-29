@@ -179,6 +179,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._save_missing_height(body)
             elif path == "/api/run":
                 self._run_command(body)
+            elif path == "/api/commands/save":
+                self._command_save(body)
+            elif path == "/api/commands/delete":
+                self._command_delete(body)
+            elif path == "/api/commands/activate":
+                self._command_activate(body)
             else:
                 self._error("unknown endpoint", 404)
         except SpotifyError as exc:
@@ -361,6 +367,36 @@ class Handler(BaseHTTPRequestHandler):
     def _save_missing_height(self, body: dict):
         height = self.app.set_missing_height(body.get("height"))
         self._json({"ok": True, "missing_height": height})
+
+    def _command_save(self, body: dict):
+        name = str(body.get("name") or "")
+        command = str(body.get("command") or "")
+        old_name = body.get("old_name")
+        try:
+            res = self.app.save_command_template(name, command,
+                                                 str(old_name) if old_name else None)
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._json({**res, "state": self.app.sources_info()})
+
+    def _command_delete(self, body: dict):
+        name = str(body.get("name") or "")
+        try:
+            res = self.app.delete_command_template(name)
+        except KeyError as exc:
+            self._error(str(exc), 404)
+            return
+        self._json({**res, "state": self.app.sources_info()})
+
+    def _command_activate(self, body: dict):
+        name = str(body.get("name") or "")
+        try:
+            res = self.app.activate_command_template(name)
+        except KeyError as exc:
+            self._error(str(exc), 404)
+            return
+        self._json({**res, "state": self.app.sources_info()})
 
     def _run_command(self, body: dict):
         playlist_id = str(body.get("playlist_id") or "")

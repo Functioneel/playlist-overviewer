@@ -104,6 +104,7 @@ def default_config() -> dict:
         "order": [],
         "missing_height": DEFAULT_MISSING_HEIGHT,
         "command": "",
+        "commands": [],
     }
 
 
@@ -119,6 +120,45 @@ def _clamp_missing_height(value: Any) -> int:
     except (TypeError, ValueError):
         return DEFAULT_MISSING_HEIGHT
     return max(60, min(4000, h))
+
+
+def _clean_commands(value: Any) -> list[dict[str, str]]:
+    """Normalise the command templates list: [{"name", "command"}, ...]."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if not isinstance(value, list):
+        return out
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        command = str(item.get("command") or "").strip()
+        if not name or not command or name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "command": command})
+    return out
+
+
+def first_artist(artist: str, artists: list[str] | None = None) -> str:
+    """The first artist of a track.
+
+    ``artists`` is the raw list from the Spotify API (preferred, exact);
+    otherwise the ``", "``-joined ``artist`` string is split at the first
+    separator.
+    """
+    if artists:
+        for name in artists:
+            if str(name).strip():
+                return str(name).strip()
+    text = (artist or "").strip()
+    if not text:
+        return ""
+    for sep in (", ", " & ", " / ", "; "):
+        if sep in text:
+            text = text.split(sep, 1)[0]
+            break
+    return text.strip()
 
 
 def load_config(path: str = DEFAULT_CONFIG) -> dict:
@@ -232,6 +272,8 @@ class App:
                     self.cfg[key] = patch[key]
             if "missing_height" in patch:
                 self.cfg["missing_height"] = _clamp_missing_height(patch["missing_height"])
+            if "commands" in patch:
+                self.cfg["commands"] = _clean_commands(patch["commands"])
             if isinstance(self.cfg.get("traktor_nml"), str):
                 self.cfg["traktor_nml"] = self.cfg["traktor_nml"].replace("\\", "/")
             if isinstance(self.cfg.get("command"), str):
@@ -239,6 +281,75 @@ class App:
             save_config(self.cfg, self.config_path)
             self.spotify_auth.client_id = self.cfg.get("spotify_client_id", "")
         return self.cfg
+
+    # -- command templates ---------------------------------------------------
+    def command_templates(self) -> list[dict[str, str]]:
+        """Named command templates: ``[{"name": ..., "command": ...}, ...]``."""
+        return _clean_commands(self.cfg.get("commands"))
+
+    def active_command_name(self) -> str:
+        """Name of the template whose command is the active one (or "")."""
+        active = (self.cfg.get("command") or "").strip()
+        if not active:
+            return ""
+        for tpl in self.command_templates():
+            if tpl["command"] == active:
+                return tpl["name"]
+        return ""
+
+    def save_command_template(self, name: str, command: str, old_name: str | None = None) -> dict:
+        """Add or update a named command template and make it the active one."""
+        name = (name or "").strip()
+        command = (command or "").strip()
+        if not name:
+            raise ValueError("Template name is required")
+        if not command:
+            raise ValueError("Command is required")
+        with self._lock:
+            templates = self.command_templates()
+            old_name = (old_name or "").strip() or None
+            idx = next((i for i, t in enumerate(templates) if t["name"] == (old_name or name)), None)
+            if idx is None:
+                idx = next((i for i, t in enumerate(templates) if t["name"] == name), None)
+            entry = {"name": name, "command": command}
+            if idx is not None:
+                templates[idx] = entry
+            else:
+                templates.append(entry)
+            self.cfg["commands"] = templates
+            self.cfg["command"] = command
+            save_config(self.cfg, self.config_path)
+        return {"ok": True, "commands": templates, "command": command,
+                "active": name}
+
+    def delete_command_template(self, name: str) -> dict:
+        """Remove a template; if it was active, switch to the first remaining one."""
+        name = (name or "").strip()
+        with self._lock:
+            templates = self.command_templates()
+            removed = next((t for t in templates if t["name"] == name), None)
+            if removed is None:
+                raise KeyError(f"template not found: {name}")
+            templates = [t for t in templates if t["name"] != name]
+            self.cfg["commands"] = templates
+            if (self.cfg.get("command") or "").strip() == removed["command"]:
+                # the active command was this template: fall back to the first remaining
+                self.cfg["command"] = templates[0]["command"] if templates else ""
+            save_config(self.cfg, self.config_path)
+        return {"ok": True, "commands": templates, "command": self.cfg.get("command", ""),
+                "active": self.active_command_name()}
+
+    def activate_command_template(self, name: str) -> dict:
+        """Make a saved template the active command (what ▶ Run executes)."""
+        name = (name or "").strip()
+        tpl = next((t for t in self.command_templates() if t["name"] == name), None)
+        if tpl is None:
+            raise KeyError(f"template not found: {name}")
+        with self._lock:
+            self.cfg["command"] = tpl["command"]
+            save_config(self.cfg, self.config_path)
+        return {"ok": True, "commands": self.command_templates(), "command": tpl["command"],
+                "active": name}
 
     # -- own order / sort ---------------------------------------------------
     def set_order(self, order: list[str]) -> None:
@@ -387,13 +498,18 @@ class App:
         if not spotify_track_id:
             raise ValueError("missing spotify track id")
         track = self._find_spotify_track(spotify_id, spotify_track_id)
+        raw = self._find_spotify_track_raw(spotify_id, spotify_track_id) or {}
         title = (track.title if track else "") or ""
+        artists_all = raw.get("artists") if isinstance(raw.get("artists"), list) else None
         artist = (track.artist if track else "") or ""
+        artist_first = first_artist(artist, [str(a) for a in artists_all if str(a).strip()]
+                                    if artists_all else None)
         values = {
             "link": f"https://open.spotify.com/track/{spotify_track_id}",
             "spotify_id": spotify_track_id,
             "title": title,
-            "artist": artist,
+            "artist": artist_first,      # only the first artist
+            "artists": artist,           # all artists, as shown in the UI
         }
         # split the template like a shell would (keep Windows path backslashes)
         try:
@@ -534,20 +650,27 @@ class App:
         with self._lock:
             return [self._job_public(j) for j in (getattr(self, "_jobs", []) or [])]
 
-    def _find_spotify_track(self, spotify_id: str, spotify_track_id: str):
-        """The SpotifyTrack for an id from the linked playlist snapshot."""
+    def _find_spotify_track_raw(self, spotify_id: str, spotify_track_id: str) -> dict | None:
+        """The raw cached dict for a Spotify track id (incl. the artists list)."""
         try:
             pl = self.spotify.fetch_playlist(spotify_id, use_cache=True)
         except SpotifyError:
             return None
         for t in pl.tracks:
             if (t.get("spotify_id") or "") == spotify_track_id:
-                return SpotifyTrack(title=t.get("title") or "", artist=t.get("artist") or "",
-                                    album=t.get("album") or "", isrc=t.get("isrc") or "",
-                                    spotify_id=t.get("spotify_id") or "",
-                                    duration_ms=int(t.get("duration_ms") or 0),
-                                    image=t.get("image") or "")
+                return t
         return None
+
+    def _find_spotify_track(self, spotify_id: str, spotify_track_id: str):
+        """The SpotifyTrack for an id from the linked playlist snapshot."""
+        t = self._find_spotify_track_raw(spotify_id, spotify_track_id)
+        if t is None:
+            return None
+        return SpotifyTrack(title=t.get("title") or "", artist=t.get("artist") or "",
+                            album=t.get("album") or "", isrc=t.get("isrc") or "",
+                            spotify_id=t.get("spotify_id") or "",
+                            duration_ms=int(t.get("duration_ms") or 0),
+                            image=t.get("image") or "")
 
     # -- spotify write operations ---------------------------------------------
     def search_tracks(self, query: str, limit: int = 10) -> list[dict]:
@@ -919,6 +1042,8 @@ class App:
             "traktor_tree": self.traktor_folders(),
             "missing_height": self.missing_height(),
             "command": self.cfg.get("command", "") or "",
+            "commands": self.command_templates(),
+            "active_command": self.active_command_name(),
             "spotify": self.spotify_auth.status(),
             "spotify_client_id": self.cfg.get("spotify_client_id", ""),
             "redirect_uri": self.redirect_uri(),

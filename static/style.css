@@ -535,6 +535,15 @@ body.has-run-panel main { padding-bottom: 240px; }
   color: #cfd8e3; font: 12.5px/1.5 "Cascadia Code", Consolas, monospace;
   white-space: pre-wrap; word-break: break-word;
 }
+.run-with { display: inline-flex; align-items: center; gap: 6px; margin-left: 10px; }
+.run-with .toolbar-label { font-size: 11px; }
+.run-with .run-select { min-width: 110px; }
+
+/* command templates (settings) */
+.cmd-template-row { margin-bottom: 7px; }
+.cmd-template-row .select { flex: 1; min-width: 0; }
+.cmd-name { flex: 0 0 170px; width: 170px; }
+
 .run-badge {
   display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding: 0 5px;
   border-radius: 99px; background: var(--accent); color: #08101f; font-size: 11px; font-weight: 700;

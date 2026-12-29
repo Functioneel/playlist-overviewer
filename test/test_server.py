@@ -599,6 +599,13 @@ class RunCommandTests(unittest.TestCase):
                      "spotify_id": "sp1", "duration_ms": 1000, "image": ""},
                     {"title": "Some Missing Song", "artist": "Artist X", "album": "B",
                      "isrc": "", "spotify_id": "spMissing", "duration_ms": 1000, "image": ""},
+                    # several artists: the raw list (as the API stores it) + joined string
+                    {"title": "Collab", "artist": "First Artist, Second Artist, Third",
+                     "artists": ["First Artist", "Second Artist", "Third"], "album": "C",
+                     "isrc": "", "spotify_id": "spMulti", "duration_ms": 1000, "image": ""},
+                    # older snapshot without the artists list: split on ", "
+                    {"title": "Old Collab", "artist": "Solo, Guest", "album": "D",
+                     "isrc": "", "spotify_id": "spOld", "duration_ms": 1000, "image": ""},
                 ],
             }, fh)
 
@@ -638,6 +645,105 @@ class RunCommandTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(marker["argv"], [
             "spMissing|Some Missing Song|Artist X|https://open.spotify.com/track/spMissing"])
+
+    def test_artist_placeholder_is_first_artist_only(self):
+        res, marker = self._run(self._command("{artist}"), spotify_id="spMulti")
+        self.assertEqual(marker["argv"], ["First Artist"])
+        # {artists} keeps all of them
+        res, marker = self._run(self._command("{artists}"), spotify_id="spMulti")
+        self.assertEqual(marker["argv"], ["First Artist, Second Artist, Third"])
+
+    def test_artist_placeholder_falls_back_to_string_split(self):
+        # old snapshot without an "artists" list: split the joined string
+        res, marker = self._run(self._command("{artist}"), spotify_id="spOld")
+        self.assertEqual(marker["argv"], ["Solo"])
+
+    # -- command templates ----------------------------------------------------
+    def test_template_save_activate_rename_delete(self):
+        r = self.app.save_command_template("Download", "dl.exe {link}")
+        self.assertEqual(r["commands"], [{"name": "Download", "command": "dl.exe {link}"}])
+        self.assertEqual(r["command"], "dl.exe {link}")
+        self.assertEqual(r["active"], "Download")
+        self.assertEqual(self.app.active_command_name(), "Download")
+        # a second template
+        r = self.app.save_command_template("Play", "ffplay {link}")
+        self.assertEqual([t["name"] for t in r["commands"]], ["Download", "Play"])
+        self.assertEqual(r["command"], "ffplay {link}")
+        self.assertEqual(self.app.active_command_name(), "Play")
+        # activate the first again
+        r = self.app.activate_command_template("Download")
+        self.assertEqual(r["command"], "dl.exe {link}")
+        self.assertEqual(r["active"], "Download")
+        # update/rename the active template
+        r = self.app.save_command_template("Fetch", "dl.exe --new {link}", old_name="Download")
+        self.assertEqual([t["name"] for t in r["commands"]], ["Fetch", "Play"])
+        self.assertEqual(r["command"], "dl.exe --new {link}")
+        self.assertEqual(r["active"], "Fetch")
+        # delete the active template -> falls back to the first remaining
+        r = self.app.delete_command_template("Fetch")
+        self.assertEqual(r["commands"], [{"name": "Play", "command": "ffplay {link}"}])
+        self.assertEqual(r["command"], "ffplay {link}")
+        self.assertEqual(r["active"], "Play")
+        # delete the last one -> no active command
+        r = self.app.delete_command_template("Play")
+        self.assertEqual(r["commands"], [])
+        self.assertEqual(r["command"], "")
+        self.assertEqual(r["active"], "")
+        with self.assertRaises(KeyError):
+            self.app.delete_command_template("nope")
+        with self.assertRaises(KeyError):
+            self.app.activate_command_template("nope")
+
+    def test_template_validation(self):
+        with self.assertRaises(ValueError):
+            self.app.save_command_template("", "x.exe {link}")
+        with self.assertRaises(ValueError):
+            self.app.save_command_template("Name", "  ")
+
+    def test_persisted_templates_survive_reload(self):
+        self.app.save_command_template("A", "a.exe {link}")
+        self.app.save_command_template("B", "b.exe {link}")
+        again = app_mod.App(self.cfg_path)
+        self.assertEqual([t["name"] for t in again.command_templates()], ["A", "B"])
+        self.assertEqual(again.cfg["command"], "b.exe {link}")
+        self.assertEqual(again.active_command_name(), "B")
+
+    def test_http_template_endpoints(self):
+        httpd = server_mod.make_server(0, self.cfg_path)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def post(path, body):
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with _local_open(req) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+        try:
+            st, r = post("/api/commands/save", {"name": "T1", "command": "one.exe {link}"})
+            self.assertEqual(st, 200)
+            self.assertEqual(r["commands"], [{"name": "T1", "command": "one.exe {link}"}])
+            self.assertEqual(r["state"]["command"], "one.exe {link}")
+            self.assertEqual(r["state"]["commands"], [{"name": "T1", "command": "one.exe {link}"}])
+            self.assertEqual(r["state"]["active_command"], "T1")
+            st, r = post("/api/commands/save", {"name": "T2", "command": "two.exe {link}"})
+            st, r = post("/api/commands/activate", {"name": "T1"})
+            self.assertEqual(r["command"], "one.exe {link}")
+            self.assertEqual(r["state"]["active_command"], "T1")
+            st, r = post("/api/commands/delete", {"name": "T1"})
+            self.assertEqual(r["state"]["active_command"], "T2")
+            self.assertEqual(r["state"]["command"], "two.exe {link}")
+            st, r = post("/api/commands/delete", {"name": "nope"})
+            self.assertEqual(st, 404)
+            st, r = post("/api/commands/save", {"name": "", "command": "x"})
+            self.assertEqual(st, 400)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_quoted_command_path_with_spaces(self):
         # a path with spaces (the python exe path may contain spaces) stays one arg

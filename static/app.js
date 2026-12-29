@@ -1674,21 +1674,130 @@ function renderSettings() {
     status.textContent = `${st.collection_tracks} tracks in collection · ${st.collection_missing} missing files on disk`;
     status.style.color = "var(--faint)";
   }
-  const cmdInput = $("#set-command");
-  if (cmdInput && document.activeElement !== cmdInput) cmdInput.value = st.command || "";
+  renderCommandSettings();
   renderSpotifyState();
 }
 
+/* fill the command-template controls from state.sources (commands + active) */
+function renderCommandSettings() {
+  const st = state.sources || {};
+  const templates = st.commands || [];
+  const activeName = activeTemplateName();
+  const sel = $("#cmd-template");
+  if (sel) {
+    sel.innerHTML = `<option value="">— choose a template —</option>` +
+      templates.map(t => `<option value="${esc(t.name)}" ${t.name === activeName ? "selected" : ""}>${esc(t.name)}${t.name === activeName ? "  (active)" : ""}</option>`).join("");
+    sel.value = activeName || "";
+  }
+  const nameInput = $("#cmd-name");
+  const cmdInput = $("#set-command");
+  const activeTpl = templates.find(t => t.name === activeName);
+  if (nameInput && document.activeElement !== nameInput) nameInput.value = activeName || "";
+  if (cmdInput && document.activeElement !== cmdInput) cmdInput.value = st.command || "";
+  const hint = $("#cmd-active-hint");
+  if (hint) {
+    if (st.command) {
+      hint.textContent = activeTpl ? `Active template: ${activeTpl.name} — ${st.command}`
+        : `Active command (not saved as a template): ${st.command}`;
+    } else if (templates.length) {
+      hint.textContent = "No active template — pick one above and press Use.";
+    } else {
+      hint.textContent = "No command templates yet — fill in a name + command and press Save template.";
+    }
+  }
+  renderRunTemplateSelect();
+  const chosen = sel ? sel.value : "";
+  const del = $("#btn-template-delete");
+  if (del) del.disabled = !chosen;
+  const use = $("#btn-template-use");
+  if (use) use.disabled = !chosen;
+}
+
+function activeTemplateName() {
+  return (state.sources && state.sources.active_command) || "";
+}
+
+function applyCommandState(res) {
+  if (!res) return;
+  if (res.state) state.sources = res.state;
+  if (state.sources) {
+    if (res.commands) state.sources.commands = res.commands;
+    if (res.command !== undefined) state.sources.command = res.command;
+    if (res.active !== undefined) state.sources.active_command = res.active;
+  }
+  renderCommandSettings();
+  if (state.overview) renderCards(state.overview);   // refresh ▶ tooltips
+}
+
+/* save the name + command inputs as the active template */
 async function saveCommand() {
-  const cmd = $("#set-command").value.trim();
+  const name = ($("#cmd-name").value || "").trim();
+  const cmd = ($("#set-command").value || "").trim();
+  if (!name) {
+    toast("Give the template a name first", true);
+    $("#cmd-name").focus();
+    return;
+  }
+  if (!cmd) { toast("Enter the command for this template", true); $("#set-command").focus(); return; }
   try {
-    const res = await api("/api/config", { method: "POST", body: JSON.stringify({ command: cmd }) });
-    state.sources.command = res.config.command || "";
-    state.sources = res.state;
-    state.config = res.config;
-    renderSettings();
-    renderCards(state.overview);
-    toast(cmd ? "Command saved" : "Command cleared");
+    // upsert by name: an existing template with this name is updated, any
+    // other name creates a new template; the saved one becomes active
+    const res = await api("/api/commands/save", { method: "POST", body: JSON.stringify({
+      name, command: cmd,
+    }) });
+    applyCommandState(res);
+    toast(`Template “${name}” saved and active`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function useCommandTemplate() {
+  const name = $("#cmd-template").value;
+  if (!name) return;
+  try {
+    const res = await api("/api/commands/activate", { method: "POST", body: JSON.stringify({ name }) });
+    applyCommandState(res);
+    toast(`Active template: ${name}`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function deleteCommandTemplate() {
+  const name = $("#cmd-template").value;
+  if (!name) return;
+  if (!confirm(`Delete command template “${name}”?`)) return;
+  try {
+    const res = await api("/api/commands/delete", { method: "POST", body: JSON.stringify({ name }) });
+    applyCommandState(res);
+    toast(`Template “${name}” deleted`);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+/* run-panel header picker: the template that ▶ Run will execute */
+function renderRunTemplateSelect() {
+  const wrap = $("#run-with-wrap");
+  const sel = $("#run-template");
+  if (!wrap || !sel) return;
+  const templates = (state.sources && state.sources.commands) || [];
+  const active = activeTemplateName();
+  wrap.hidden = !templates.length;
+  if (!templates.length) return;
+  sel.innerHTML = templates.map(t =>
+    `<option value="${esc(t.name)}" ${t.name === active ? "selected" : ""}>${esc(t.name)}</option>`).join("") +
+    (active ? "" : `<option value="" selected>— no template —</option>`);
+  sel.value = active || "";
+}
+
+async function activateRunTemplate(name) {
+  if (!name || name === activeTemplateName()) return;
+  try {
+    const res = await api("/api/commands/activate", { method: "POST", body: JSON.stringify({ name }) });
+    applyCommandState(res);
+    toast(`Active template: ${name}`);
   } catch (e) {
     toast(e.message, true);
   }
@@ -1907,6 +2016,24 @@ function wire() {
   $("#set-nml").addEventListener("keydown", e => { if (e.key === "Enter") saveNml(); });
   $("#btn-save-command").addEventListener("click", saveCommand);
   $("#set-command").addEventListener("keydown", e => { if (e.key === "Enter") saveCommand(); });
+  $("#cmd-name").addEventListener("keydown", e => { if (e.key === "Enter") saveCommand(); });
+  $("#cmd-template").addEventListener("change", () => {
+    const name = $("#cmd-template").value;
+    const tpl = ((state.sources && state.sources.commands) || []).find(t => t.name === name);
+    if (tpl) {
+      $("#cmd-name").value = tpl.name;
+      $("#set-command").value = tpl.command;
+    }
+    const del = $("#btn-template-delete");
+    if (del) del.disabled = !name;
+    const use = $("#btn-template-use");
+    if (use) use.disabled = !name;
+  });
+  $("#btn-template-use").addEventListener("click", useCommandTemplate);
+  $("#btn-template-delete").addEventListener("click", deleteCommandTemplate);
+  $("#run-template").addEventListener("change", () => {
+    activateRunTemplate($("#run-template").value);
+  });
 
   // command output panel
   $("#btn-output").addEventListener("click", () => {

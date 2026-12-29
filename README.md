@@ -177,23 +177,44 @@ coverage denominator.  Stored per link in `config.json` as
 ## Running a command for a missing track
 
 Each missing track has a **▶ Run** button (on the detail Missing tab and, on
-hover, on the card's missing list).  It runs the command configured in
-**Settings → Missing-track command**, with these placeholders:
+hover, on the card's missing list).  It runs the **active command template**
+from **Settings → Missing-track command templates**.
+
+### Command templates
+
+A template is a named command, e.g. `SpotiFLAC` → `SpotiFLAC.exe {link}`.
+Settings → *Missing-track command templates*:
+
+* pick a saved template in the select, the name + command fields fill in;
+  **Use** makes it the active one (what ▶ Run executes);
+* edit the name/command and **Save template** to add a new template or
+  update one with the same name (it becomes active);
+* **Delete** removes the selected template (if it was active, the first
+  remaining template becomes active).
+
+The **Run with** select in the Command output panel header switches the
+active template on the fly.  Templates are stored in `config.json` as
+`"commands": [{"name": ..., "command": ...}]`; `"command"` holds the active
+template's text (`GET /api/state` returns `commands` and `active_command`).
+
+### Placeholders
 
 | Placeholder | Value |
 |---|---|
 | `{link}` | the Spotify track URL: `https://open.spotify.com/track/<id>` |
 | `{spotify_id}` | the Spotify track id |
-| `{title}` / `{artist}` | the track's title / artist |
+| `{title}` | the track's title |
+| `{artist}` | the **first** artist only (e.g. `Artist A` for "Artist A, Artist B") |
+| `{artists}` | all artists, comma-joined (`Artist A, Artist B`) |
 
-Example: `something.exe {link}` (quote paths that contain spaces).
+Example: `"X:/Tools/something.exe" --extract-artist "{artist} - {title}" -o .`
+(quote paths/values that contain spaces).
 
 The command is started in the **folder where the playlist's own files
 live** — the most common directory of the playlist's matched Traktor files
 (the files on disk win).  So a downloader that writes to its working
-directory lands next to the other files of that playlist.  The command
-template is stored in `config.json` as `"command"` (a link may override it
-with its own `"command"`).
+directory lands next to the other files of that playlist.  A link may
+override the template with its own `"command"`.
 
 ### Command output
 
@@ -282,7 +303,10 @@ POST /api/links/delete             {key: <spotify id>}
 POST /api/order                    {order: [<spotify id>, ...]}       own order
 POST /api/sort                     {key, dir}                         sort option
 POST /api/missing_height           {height}  shared height (px) of all missing lists
-POST /api/run                      {playlist_id, spotify_id}  run the command for a missing track
+POST /api/commands/save            {name, command, old_name?}  save a template (and make it active)
+POST /api/commands/activate        {name}  make a template the active one
+POST /api/commands/delete          {name}  delete a template (falls back to the first remaining)
+POST /api/run                      {playlist_id, spotify_id}  run the active template for a missing track
                                     → {ok, job_id, pid, command, cwd, link, job}
 GET  /api/jobs                     recent command jobs (newest first, incl. output)
 GET  /api/job?id=…                 one job: {status: running|done|failed, returncode, output[], cwd, ...}

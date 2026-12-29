@@ -92,14 +92,24 @@
         </div>
 
         <div class="field wide cmd-field">
-          <span>Missing-track command (run per missing track)</span>
-          <div class="input-row">
-            <input type="text" id="set-command" spellcheck="false" placeholder="e.g. something.exe {link}">
-            <button class="btn ghost small" id="btn-save-command">Save</button>
+          <span>Missing-track command templates (run per missing track with ▶ Run)</span>
+          <div class="input-row cmd-template-row">
+            <select id="cmd-template" class="select" title="Saved command templates">
+              <option value="">— choose a template —</option>
+            </select>
+            <button class="btn ghost small" id="btn-template-use" title="Make this template the active one for ▶ Run">Use</button>
+            <button class="btn ghost small danger" id="btn-template-delete" title="Delete the selected template">Delete</button>
           </div>
+          <div class="input-row">
+            <input type="text" id="cmd-name" class="cmd-name" spellcheck="false" placeholder="Template name, e.g. SpotiFLAC" autocomplete="off">
+            <input type="text" id="set-command" spellcheck="false" placeholder="e.g. something.exe {link}">
+            <button class="btn ghost small" id="btn-save-command" title="Save as a template and make it the active command">Save template</button>
+          </div>
+          <small class="hint" id="cmd-active-hint"></small>
           <small class="hint">
-            Runs when you press <b>▶ Run</b> on a missing track. Placeholders: <code>{link}</code>
-            (Spotify track URL), <code>{spotify_id}</code>, <code>{title}</code>, <code>{artist}</code>.
+            Press <b>▶ Run</b> on a missing track to execute the active template. Placeholders:
+            <code>{link}</code> (Spotify track URL), <code>{spotify_id}</code>, <code>{title}</code>,
+            <code>{artist}</code> (first artist only), <code>{artists}</code> (all artists).
             Starts in the folder where the playlist's own files live (so downloads land next to them).
             Test: <code>something.exe {link}</code> · <code>ffplay {link}</code> · <code>cmd /c echo {link}</code>
           </small>
@@ -257,6 +267,10 @@
       <span class="run-title">Command output</span>
       <select id="run-job-select" class="select run-select" title="Recent commands"></select>
       <span class="run-status" id="run-status"></span>
+      <span class="run-with" id="run-with-wrap" hidden>
+        <span class="toolbar-label">Run with</span>
+        <select id="run-template" class="select run-select" title="Active command template (what ▶ Run executes)"></select>
+      </span>
       <button class="btn ghost small" id="run-clear" title="Hide the output panel">Hide</button>
     </header>
     <div class="run-meta" id="run-meta"></div>

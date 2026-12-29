@@ -424,14 +424,17 @@ class SpotifyClient:
                     continue  # local files cannot be matched to a real Spotify track
                 if item.get("type") not in (None, "track"):
                     continue  # podcast episodes etc.
-                artists = ", ".join(
-                    a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict)
-                )
+                artist_names = [
+                    (a.get("name") or "").strip()
+                    for a in (item.get("artists") or []) if isinstance(a, dict) and a.get("name")
+                ]
+                artists = ", ".join(artist_names)
                 album_obj = item.get("album") or {}
                 album = album_obj.get("name") or ""
                 tracks.append({
                     "title": item.get("name") or "",
                     "artist": artists,
+                    "artists": artist_names,
                     "album": album,
                     "isrc": ((item.get("external_ids") or {}).get("isrc")) or "",
                     "spotify_id": item.get("id") or "",
@@ -482,11 +485,14 @@ class SpotifyClient:
             if not isinstance(item, dict):
                 continue
             album_obj = item.get("album") or {}
+            artist_names = [
+                (a.get("name") or "").strip()
+                for a in (item.get("artists") or []) if isinstance(a, dict) and a.get("name")
+            ]
             out.append({
                 "title": item.get("name") or "",
-                "artist": ", ".join(
-                    a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict)
-                ),
+                "artist": ", ".join(artist_names),
+                "artists": artist_names,
                 "album": album_obj.get("name") or "",
                 "isrc": ((item.get("external_ids") or {}).get("isrc")) or "",
                 "spotify_id": item.get("id") or "",
