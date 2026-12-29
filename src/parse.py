@@ -179,6 +179,7 @@ class SpotifyTrack:
     isrc: str = ""
     spotify_id: str = ""
     duration_ms: int = 0
+    image: str = ""
 
 
 @dataclass
@@ -210,6 +211,7 @@ class SpotifyPlaylist:
                     isrc=str(t.get("isrc") or ""),
                     spotify_id=str(t.get("spotify_id") or ""),
                     duration_ms=int(t.get("duration_ms") or 0),
+                    image=str(t.get("image") or ""),
                 )
                 for t in tracks
             ],

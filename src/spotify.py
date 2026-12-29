@@ -32,7 +32,7 @@ AUTHORIZE_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
 API_BASE = "https://api.spotify.com/v1"
 
-SCOPES = "playlist-read-private playlist-read-collaborative"
+SCOPES = "playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private"
 
 # how long before expiry to refresh the access token
 REFRESH_MARGIN = 120
@@ -40,8 +40,14 @@ REFRESH_MARGIN = 120
 # playlist items fields we actually need (smaller payloads, fewer quota units)
 ITEM_FIELDS = (
     "items(is_local,is_playable,item(id,name,duration_ms,type,is_local,"
-    "external_ids(isrc),artists(name),album(name))),"
+    "external_ids(isrc),artists(name),album(name,images(url)))),"
     "total,limit,offset,next"
+)
+
+# search result fields (tracks)
+SEARCH_FIELDS = (
+    "tracks(items(id,name,duration_ms,external_ids(isrc),"
+    "artists(name),album(name,images(url))),limit,offset,total)"
 )
 
 
@@ -279,7 +285,8 @@ class SpotifyClient:
 
     # -- low-level request with retry / 401 refresh ---------------------------
     def _request(self, path_or_url: str, params: dict | None = None,
-                 max_retries: int = 3) -> dict:
+                 max_retries: int = 3, method: str = "GET",
+                 body: dict | None = None) -> dict:
         url = path_or_url if path_or_url.startswith("http") else API_BASE + path_or_url
         if params:
             sep = "&" if "?" in url else "?"
@@ -289,13 +296,19 @@ class SpotifyClient:
         attempt = 0
         while True:
             token = self.auth.access_token(force_refresh=refreshed)
-            req = urllib.request.Request(url, headers={
+            headers = {
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
-            })
+            }
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, headers=headers, data=data, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw.strip() else {}
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", "replace")
                 try:
@@ -414,7 +427,8 @@ class SpotifyClient:
                 artists = ", ".join(
                     a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict)
                 )
-                album = (item.get("album") or {}).get("name") or ""
+                album_obj = item.get("album") or {}
+                album = album_obj.get("name") or ""
                 tracks.append({
                     "title": item.get("name") or "",
                     "artist": artists,
@@ -422,6 +436,7 @@ class SpotifyClient:
                     "isrc": ((item.get("external_ids") or {}).get("isrc")) or "",
                     "spotify_id": item.get("id") or "",
                     "duration_ms": int(item.get("duration_ms") or 0),
+                    "image": _image_url(album_obj),
                 })
             nxt = page.get("next")
             offset += len(page.get("items") or [])
@@ -451,9 +466,77 @@ class SpotifyClient:
         except OSError:
             pass
 
+    # -- search ---------------------------------------------------------------
+    def search_tracks(self, query: str, limit: int = 10) -> list[dict]:
+        """Search the Spotify catalog for tracks matching ``query``."""
+        if not query or not query.strip():
+            return []
+        page = self._request("/search", {
+            "q": query[:250],
+            "type": "track",
+            "limit": max(1, min(10, limit)),
+            "fields": SEARCH_FIELDS,
+        })
+        out: list[dict] = []
+        for item in ((page.get("tracks") or {}).get("items") or []):
+            if not isinstance(item, dict):
+                continue
+            album_obj = item.get("album") or {}
+            out.append({
+                "title": item.get("name") or "",
+                "artist": ", ".join(
+                    a.get("name", "") for a in (item.get("artists") or []) if isinstance(a, dict)
+                ),
+                "album": album_obj.get("name") or "",
+                "isrc": ((item.get("external_ids") or {}).get("isrc")) or "",
+                "spotify_id": item.get("id") or "",
+                "uri": item.get("uri") or "",
+                "duration_ms": int(item.get("duration_ms") or 0),
+                "image": _image_url(album_obj),
+            })
+        return out
+
+    # -- playlist writes ------------------------------------------------------
+    def add_tracks_to_playlist(self, playlist_id: str, uris: list[str],
+                               position: int | None = None) -> str:
+        """Append (or insert at ``position``) track URIs; returns snapshot_id."""
+        uris = [u for u in uris if u]
+        snapshot = ""
+        for start in range(0, len(uris), 100):  # API max 100 per request
+            body: dict = {"uris": uris[start:start + 100]}
+            if position is not None and start == 0:
+                body["position"] = int(position)
+            res = self._request(f"/playlists/{playlist_id}/items", method="POST", body=body)
+            snapshot = res.get("snapshot_id") or snapshot
+        return snapshot
+
+    def remove_tracks_from_playlist(self, playlist_id: str, uris: list[str],
+                                    snapshot_id: str = "") -> str:
+        """Remove tracks by URI; returns snapshot_id."""
+        uris = [u for u in uris if u]
+        snapshot = ""
+        for start in range(0, len(uris), 100):
+            body: dict = {"items": [{"uri": u} for u in uris[start:start + 100]]}
+            if snapshot_id:
+                body["snapshot_id"] = snapshot_id
+            res = self._request(f"/playlists/{playlist_id}/items", method="DELETE", body=body)
+            snapshot = res.get("snapshot_id") or snapshot
+        return snapshot
+
 
 def cache_file_for(cache_dir: str, playlist_id: str) -> str:
     return os.path.join(cache_dir, f"{_safe(playlist_id)}.json")
+
+
+def _image_url(album: dict) -> str:
+    """Best (largest) image URL from an album object, if any."""
+    images = album.get("images") if isinstance(album, dict) else None
+    if not images:
+        return ""
+    for img in images:
+        if isinstance(img, dict) and img.get("url"):
+            return str(img["url"])
+    return ""
 
 
 def _safe(value: str) -> str:

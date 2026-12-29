@@ -242,6 +242,192 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(r["connected"])
         self.assertTrue(r["error"])
 
+    # -- helpers for the newer features ---------------------------------------
+    def _authorize(self):
+        _, res = self.post("/api/spotify/auth/start")
+        state = urllib.parse.parse_qs(urllib.parse.urlparse(res["authorize_url"]).query)["state"][0]
+        self.raw("/callback?code=abc&state=" + urllib.parse.quote(state))
+
+    def _link(self, name="List", spotify_id="plA", traktor="Genre / Big List", folder=""):
+        _, res = self.post("/api/links", {"link": {
+            "name": name, "spotify": {"id": spotify_id, "name": name},
+            "traktor": traktor, "folder": folder}})
+        return res
+
+    # -- folders ----------------------------------------------------------------
+    def test_folders_create_and_assign(self):
+        self._authorize()
+        res = self._link(name="One", folder="DnB")
+        self.assertEqual(res["overview"]["folders"], ["DnB"])
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["folder"], "DnB")
+        # another link in the same folder, no duplicate folder entry
+        res = self._link(name="Two", spotify_id="plB", folder="DnB")
+        self.assertEqual(res["overview"]["folders"], ["DnB"])
+        # a link without folder stays in root
+        res = self._link(name="Three", spotify_id="plA", traktor="Genre / Tiny", folder="")
+        self.assertEqual(res["overview"]["links"][0]["folder"], "")
+        # the folder list is persisted in config.json
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            self.assertIn("DnB", json.load(fh)["folders"])
+
+    def test_folders_update_and_rename(self):
+        self._authorize()
+        self._link(name="One", folder="DnB")
+        # add a folder
+        _, res = self.post("/api/folders", {"folders": ["DnB", "House"]})
+        self.assertEqual(res["folders"], ["DnB", "House"])
+        # rename DnB -> Drum & Bass moves the link
+        _, res = self.post("/api/folders/rename", {"old": "DnB", "new": "Drum & Bass"})
+        self.assertEqual(res["folders"], ["Drum & Bass", "House"])
+        self.assertEqual(res["overview"]["links"][0]["folder"], "Drum & Bass")
+        # delete House (no links): just removed
+        _, res = self.post("/api/folders/rename", {"old": "House", "new": ""})
+        self.assertEqual(res["folders"], ["Drum & Bass"])
+        # deleting a folder with links moves them to root
+        _, res = self.post("/api/folders/rename", {"old": "Drum & Bass", "new": ""})
+        self.assertEqual(res["folders"], [])
+        self.assertEqual(res["overview"]["links"][0]["folder"], "")
+        # unknown folder -> 404
+        status, _ = self.post("/api/folders/rename", {"old": "Nope", "new": "X"})
+        self.assertEqual(status, 404)
+
+    # -- own order + sort persistence -------------------------------------------
+    def test_own_order(self):
+        self._authorize()
+        self._link(name="A", spotify_id="plA")
+        self._link(name="B", spotify_id="plB")
+        # default own order follows config order
+        _, ov = self.get("/api/overview")
+        self.assertEqual([l["name"] for l in ov["links"]], ["A", "B"])
+        # reorder: B first
+        _, res = self.post("/api/order", {"order": ["plB", "plA"]})
+        self.assertEqual([l["name"] for l in res["overview"]["links"]], ["B", "A"])
+        self.assertEqual(res["overview"]["order"], ["plB", "plA"])
+        # persisted in config.json
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["order"], ["plB", "plA"])
+        # overview still returns them in the saved order
+        _, ov = self.get("/api/overview")
+        self.assertEqual([l["name"] for l in ov["links"]], ["B", "A"])
+
+    def test_sort_persisted(self):
+        status, r = self.post("/api/sort", {"key": "coverage", "dir": "asc"})
+        self.assertTrue(r["ok"])
+        _, ov = self.get("/api/overview")
+        self.assertEqual(ov["sort"], {"key": "coverage", "dir": "asc"})
+        # invalid dir falls back to desc
+        self.post("/api/sort", {"key": "name", "dir": "weird"})
+        _, ov = self.get("/api/overview")
+        self.assertEqual(ov["sort"], {"key": "name", "dir": "desc"})
+
+    # -- extras: ignore / merge ---------------------------------------------------
+    def test_ignore_extra(self):
+        self._authorize()
+        res = self._link(name="One")
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["extra_count"], 2)
+        extra_key = link["extra_rows"][0]["key"]
+        _, res = self.post("/api/extras/ignore", {"playlist_id": "plA", "traktor_key": extra_key, "ignore": True})
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["extra_count"], 1)
+        self.assertEqual(link["ignored_count"], 1)
+        self.assertEqual(link["ignored_rows"][0]["key"], extra_key)
+        self.assertNotIn(extra_key, [e["key"] for e in link["extra_rows"]])
+        self.assertIn(extra_key, link["ignored_extras"])
+        # un-ignore
+        _, res = self.post("/api/extras/ignore", {"playlist_id": "plA", "traktor_key": extra_key, "ignore": False})
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["extra_count"], 2)
+        self.assertEqual(link["ignored_count"], 0)
+        # unknown link -> 404
+        status, _ = self.post("/api/extras/ignore", {"playlist_id": "nope", "traktor_key": extra_key, "ignore": True})
+        self.assertEqual(status, 404)
+
+    def test_merge_extra(self):
+        self._authorize()
+        res = self._link(name="One")
+        link = res["overview"]["links"][0]
+        # "Lost Track" (sp3) is missing; Gamma/Delta are extras
+        self.assertEqual(link["missing"], 1)
+        self.assertEqual(link["extra_count"], 2)
+        missing_sp = link["missing_rows"][0]["spotify"]
+        self.assertEqual(missing_sp["spotify_id"], "sp3")
+        gamma_key = next(e["key"] for e in link["extra_rows"] if e["title"] == "Gamma (Ext Remix)")
+        _, res = self.post("/api/extras/merge", {
+            "playlist_id": "plA", "traktor_key": gamma_key, "spotify_id": "sp3"})
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["missing"], 0)
+        self.assertEqual(link["matched"], 3)
+        self.assertEqual(link["extra_count"], 1)
+        # the merged pair shows up as manual in the matched rows
+        manual = [m for m in link["matched_rows"] if m.get("manual")]
+        self.assertEqual(len(manual), 1)
+        self.assertEqual(manual[0]["spotify"]["spotify_id"], "sp3")
+        self.assertEqual(manual[0]["traktor"]["key"], gamma_key)
+        self.assertEqual(link["merges"], {gamma_key: "sp3"})
+        # merging also removes the extra from the ignored list
+        # unmerge -> back to missing + extra
+        _, res = self.post("/api/extras/merge", {
+            "playlist_id": "plA", "traktor_key": gamma_key, "spotify_id": None})
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["missing"], 1)
+        self.assertEqual(link["extra_count"], 2)
+        self.assertEqual(link["merges"], {})
+
+    def test_merge_extra_drops_ignored(self):
+        self._authorize()
+        res = self._link(name="One")
+        link = res["overview"]["links"][0]
+        gamma_key = next(e["key"] for e in link["extra_rows"] if e["title"] == "Gamma (Ext Remix)")
+        self.post("/api/extras/ignore", {"playlist_id": "plA", "traktor_key": gamma_key, "ignore": True})
+        _, res = self.post("/api/extras/merge", {"playlist_id": "plA", "traktor_key": gamma_key, "spotify_id": "sp3"})
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["ignored_count"], 0)
+        self.assertEqual(link["ignored_extras"], [])
+
+    # -- search + add to Spotify ---------------------------------------------------
+    def test_search_endpoint(self):
+        self._authorize()
+        status, r = self.post("/api/spotify/search", {"q": "Lost Track"})
+        self.assertTrue(r["ok"])
+        self.assertEqual([x["spotify_id"] for x in r["results"]], ["cat1", "cat2"])
+        self.assertEqual(r["results"][0]["title"], "Lost Track")
+        # empty query -> no results, still ok
+        status, r = self.post("/api/spotify/search", {"q": "  "})
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["results"], [])
+
+    def test_search_without_connection(self):
+        status, r = self.post("/api/spotify/search", {"q": "Lost Track"})
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["error"])
+
+    def test_add_track_to_spotify(self):
+        self._authorize()
+        self._link(name="One")
+        status, r = self.post("/api/spotify/add", {"playlist_id": "plA", "spotify_id": "cat1"})
+        self.assertEqual(status, 200)
+        self.assertTrue(r["ok"], r)
+        # the playlist snapshot was refreshed: now 4 spotify tracks, and the new
+        # track appears in the overview (and its image is exposed for thumbnails)
+        link = r["overview"]["links"][0]
+        self.assertEqual(link["total"], 4)
+        titles = [m["spotify"]["title"] for m in link["matched_rows"] + link["missing_rows"]]
+        self.assertIn("Lost Track", titles)
+        # cat1 is the same title/artist as sp3 -> should auto-match the Traktor
+        # track of the same name? It's an extra, so it stays in missing/extra
+        allsp = link["matched_rows"] + link["missing_rows"]
+        added = next(m["spotify"] for m in allsp if m["spotify"]["spotify_id"] == "cat1")
+        self.assertEqual(added["image"], "https://img/cat1.jpg")
+        # the write went through the API as POST /playlists/plA/items
+        self.assertEqual(self.fake.writes[-1][0], "POST")
+        self.assertEqual(self.fake.writes[-1][2]["uris"], ["spotify:track:cat1"])
+
+    def test_add_track_requires_fields(self):
+        status, r = self.post("/api/spotify/add", {"playlist_id": "plA"})
+        self.assertEqual(status, 400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

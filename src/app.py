@@ -85,6 +85,9 @@ def default_config() -> dict:
         "traktor_nml": nml.replace("\\", "/"),
         "spotify_client_id": os.environ.get("SPOTIFY_CLIENT_ID", ""),
         "playlists": [],
+        "folders": [],
+        "sort": {"key": "missing", "dir": "desc"},
+        "order": [],
     }
 
 
@@ -193,7 +196,8 @@ class App:
 
     def update_config(self, patch: dict) -> dict:
         with self._lock:
-            for key in ("traktor_nml", "spotify_client_id", "playlists", "port"):
+            for key in ("traktor_nml", "spotify_client_id", "playlists", "port",
+                        "folders", "sort", "order"):
                 if key in patch:
                     self.cfg[key] = patch[key]
             if isinstance(self.cfg.get("traktor_nml"), str):
@@ -201,6 +205,127 @@ class App:
             save_config(self.cfg, self.config_path)
             self.spotify_auth.client_id = self.cfg.get("spotify_client_id", "")
         return self.cfg
+
+    # -- folders / order ---------------------------------------------------
+    def folders(self) -> list[str]:
+        return [str(f) for f in (self.cfg.get("folders") or []) if str(f).strip()]
+
+    def ensure_folder(self, name: str) -> str:
+        """Return a valid folder name (adds it to config if new). Empty = root."""
+        name = (name or "").strip()
+        if not name:
+            return ""
+        with self._lock:
+            folders = self.folders()
+            if name not in folders:
+                folders.append(name)
+                self.cfg["folders"] = folders
+                save_config(self.cfg, self.config_path)
+        return name
+
+    def set_order(self, order: list[str]) -> None:
+        """Save the user's own playlist order (list of spotify ids)."""
+        with self._lock:
+            self.cfg["order"] = [str(o) for o in order if str(o).strip()]
+            save_config(self.cfg, self.config_path)
+
+    def set_sort(self, key: str, direction: str) -> None:
+        self.cfg["sort"] = {"key": key, "dir": direction}
+        save_config(self.cfg, self.config_path)
+
+    def folders_update(self, folders: list[str]) -> list[str]:
+        """Set the folder list; links pointing to removed folders move to root."""
+        with self._lock:
+            clean: list[str] = []
+            for f in folders:
+                f = str(f).strip()
+                if f and f not in clean:
+                    clean.append(f)
+            self.cfg["folders"] = clean
+            for link in self.cfg.get("playlists") or []:
+                if link.get("folder") and link["folder"] not in clean:
+                    link["folder"] = ""
+            save_config(self.cfg, self.config_path)
+        return clean
+
+    def rename_folder(self, old: str, new: str) -> list[str]:
+        new = (new or "").strip()
+        with self._lock:
+            folders = self.folders()
+            if old not in folders:
+                raise KeyError(f"folder not found: {old}")
+            if new:
+                folders[folders.index(old)] = new
+            else:  # empty name deletes the folder
+                folders.remove(old)
+            self.cfg["folders"] = folders
+            for link in self.cfg.get("playlists") or []:
+                if link.get("folder") == old:
+                    link["folder"] = new if new else ""
+            save_config(self.cfg, self.config_path)
+        return folders
+
+    # -- link manual decisions ------------------------------------------------
+    def _find_link(self, spotify_id: str) -> dict:
+        for link in self.cfg.get("playlists") or []:
+            if self.link_key(link) == spotify_id:
+                return link
+        raise KeyError(f"link not found: {spotify_id}")
+
+    def ignore_extra(self, spotify_id: str, traktor_key: str, ignore: bool) -> dict:
+        """Mark a Traktor extra as ignored (or un-ignore it)."""
+        with self._lock:
+            link = self._find_link(spotify_id)
+            ignored = list(link.get("ignored_extras") or [])
+            if ignore and traktor_key not in ignored:
+                ignored.append(traktor_key)
+            if not ignore and traktor_key in ignored:
+                ignored.remove(traktor_key)
+            link["ignored_extras"] = ignored
+            save_config(self.cfg, self.config_path)
+        return link
+
+    def merge_extra(self, spotify_id: str, traktor_key: str,
+                    target_spotify_id: str | None) -> dict:
+        """Pair an extra Traktor track with a Spotify track (or clear it).
+
+        ``target_spotify_id`` is the spotify track id the extra corresponds to;
+        ``None``/empty removes the merge.
+        """
+        with self._lock:
+            link = self._find_link(spotify_id)
+            merges = dict(link.get("merges") or {})
+            if target_spotify_id:
+                merges[traktor_key] = str(target_spotify_id)
+                # a merged extra is no longer an ignored one
+                ignored = [k for k in (link.get("ignored_extras") or []) if k != traktor_key]
+                link["ignored_extras"] = ignored
+            else:
+                merges.pop(traktor_key, None)
+            link["merges"] = merges
+            save_config(self.cfg, self.config_path)
+        return link
+
+    # -- spotify write operations ---------------------------------------------
+    def search_tracks(self, query: str, limit: int = 10) -> list[dict]:
+        return self.spotify.search_tracks(query, limit=limit)
+
+    def add_spotify_track(self, playlist_id: str, spotify_track_id: str) -> dict:
+        """Add a track (by Spotify id) to the linked Spotify playlist.
+
+        After the write the playlist snapshot is refreshed so the overview
+        immediately reflects the change.
+        """
+        if not spotify_track_id:
+            raise ValueError("missing spotify track id")
+        uri = f"spotify:track:{spotify_track_id}"
+        snapshot = self.spotify.add_tracks_to_playlist(playlist_id, [uri])
+        self.spotify.invalidate(playlist_id)
+        try:
+            self.spotify.fetch_playlist(playlist_id, use_cache=False)
+        except SpotifyError:
+            pass  # write succeeded; refresh will retry later
+        return {"ok": True, "snapshot_id": snapshot, "uri": uri}
 
     # -- traktor -----------------------------------------------------------
     def refresh(self, force: bool = False) -> LibraryState:
@@ -279,8 +404,36 @@ class App:
     def link_key(self, link: dict) -> str:
         return self.link_spotify_id(link)
 
+    # -- manual decisions stored on a link -----------------------------------
+    @staticmethod
+    def _link_merges(link: dict) -> dict[str, str]:
+        """traktor key -> spotify id: extras manually treated as a Spotify track."""
+        merges = link.get("merges") or {}
+        return {str(k): str(v) for k, v in merges.items() if k and v}
+
+    @staticmethod
+    def _link_ignored(link: dict) -> set[str]:
+        return {str(k) for k in (link.get("ignored_extras") or []) if k}
+
+    def _spotify_track_dict(self, sp: SpotifyTrack) -> dict:
+        return {"title": sp.title, "artist": sp.artist, "album": sp.album,
+                "isrc": sp.isrc, "spotify_id": sp.spotify_id,
+                "duration_ms": sp.duration_ms, "image": sp.image}
+
+    def _traktor_track_dict(self, tr: TraktorTrack) -> dict:
+        return {"title": tr.title, "artist": tr.artist, "path": tr.path,
+                "exists": tr.exists, "key": tr.key}
+
     def compare_link(self, link: dict) -> dict[str, Any]:
-        """Compare one playlist link and return matched / missing / extra data."""
+        """Compare one playlist link and return matched / missing / extra data.
+
+        A link can carry manual overrides:
+
+        * ``merges``  ``{traktor_key: spotify_id}`` — the extra is manually
+          regarded as that Spotify track (counts as matched, no longer extra);
+        * ``ignored_extras`` ``[traktor_key, ...]`` — extras that are fine and
+          should not be reported (hidden from the extra list / count).
+        """
         st = self._state()
         lib = st.library or TraktorLibrary(collection={})
         sp_id = self.link_spotify_id(link)
@@ -316,46 +469,83 @@ class App:
         else:
             candidates = list(lib.collection.values())
 
+        merges = self._link_merges(link)          # traktor key -> spotify id
+        ignored = self._link_ignored(link)        # set of traktor keys
+
+        # manual merges: map spotify index -> (traktor candidate index or None)
+        key_to_idx = {tr.key: j for j, tr in enumerate(candidates)}
+        manual: dict[int, int] = {}               # spotify index -> candidate index
+        for tkey, sp_spotify_id in merges.items():
+            j = key_to_idx.get(tkey)
+            if j is None:
+                continue
+            for i, sp in enumerate(sp_tracks):
+                if sp.spotify_id == sp_spotify_id and i not in manual:
+                    manual[i] = j
+                    break
+
+        # auto-match only the Spotify tracks that were not merged manually
+        auto_input = [sp for i, sp in enumerate(sp_tracks) if i not in manual]
+        auto_map = {i: n for n, i in enumerate(range(len(sp_tracks))) if i not in manual}
         index = build_title_index(candidates)
-        matches = match_tracks(sp_tracks, index)
+        auto_matches = match_tracks(auto_input, index)
+        # re-key auto matches back onto the original Spotify indexes
+        orig_idx = [i for i in range(len(sp_tracks)) if i not in manual]
+        auto_by_origin: dict[int, Any] = {orig_idx[n]: m for n, m in auto_matches.items()}
 
         matched_rows = []
         missing_rows = []
+        used_cand: set[int] = set(manual.values())
         for i, sp in enumerate(sp_tracks):
-            m = matches.get(i)
-            if m is not None:
-                tr = candidates[m.traktor_index]
+            m = auto_by_origin.get(i)
+            if i in manual:
+                tr = candidates[manual[i]]
+                used_cand.add(manual[i])
                 matched_rows.append({
                     "index": i + 1,
-                    "spotify": {"title": sp.title, "artist": sp.artist, "album": sp.album,
-                                "isrc": sp.isrc, "spotify_id": sp.spotify_id,
-                                "duration_ms": sp.duration_ms},
-                    "traktor": {"title": tr.title, "artist": tr.artist, "path": tr.path,
-                                "exists": tr.exists, "key": tr.key},
+                    "spotify": self._spotify_track_dict(sp),
+                    "traktor": self._traktor_track_dict(tr),
+                    "score": 1.0,
+                    "title_sim": 1.0,
+                    "artist_sim": 1.0,
+                    "manual": True,
+                })
+            elif m is not None:
+                tr = candidates[m.traktor_index]
+                used_cand.add(m.traktor_index)
+                matched_rows.append({
+                    "index": i + 1,
+                    "spotify": self._spotify_track_dict(sp),
+                    "traktor": self._traktor_track_dict(tr),
                     "score": round(m.score, 3),
                     "title_sim": round(m.title_sim, 3),
                     "artist_sim": round(m.artist_sim, 3),
+                    "manual": False,
                 })
             else:
                 missing_rows.append({
                     "index": i + 1,
-                    "spotify": {"title": sp.title, "artist": sp.artist, "album": sp.album,
-                                "isrc": sp.isrc, "spotify_id": sp.spotify_id,
-                                "duration_ms": sp.duration_ms},
+                    "spotify": self._spotify_track_dict(sp),
                 })
 
-        matched_cand_idx = {m.traktor_index for m in matches.values()}
         extra_rows = []
+        ignored_rows = []
         for j, tr in enumerate(candidates):
-            if j not in matched_cand_idx:
-                extra_rows.append({"title": tr.title, "artist": tr.artist,
-                                   "path": tr.path, "exists": tr.exists, "key": tr.key})
+            if j in used_cand:
+                continue
+            row = self._traktor_track_dict(tr)
+            if tr.key in ignored:
+                row["ignored"] = True
+                ignored_rows.append(row)
+            else:
+                extra_rows.append(row)
 
         total = len(sp_tracks)
         matched = len(matched_rows)
         missing = len(missing_rows)
         return {
             "name": link.get("name") or (spotify_pl.name if spotify_pl else "") or pl_name,
+            "folder": link.get("folder") or "",
             "spotify": {"id": sp_id, "name": spotify_pl.name if spotify_pl else pl_name,
                         "owner": spotify_pl.owner if spotify_pl else "",
                         "image": spotify_pl.image if spotify_pl else "",
@@ -370,9 +560,13 @@ class App:
             "coverage": round(matched / total * 100, 1) if total else 0.0,
             "missing_pct": round(missing / total * 100, 1) if total else 0.0,
             "extra_count": len(extra_rows),
+            "ignored_count": len(ignored_rows),
             "missing_rows": missing_rows,
             "matched_rows": matched_rows,
             "extra_rows": extra_rows,
+            "ignored_rows": ignored_rows,
+            "merges": merges,
+            "ignored_extras": sorted(ignored),
         }
 
     def _playlist_from_cache_safe(self, playlist_id: str) -> SpotifyPlaylist | None:
@@ -383,6 +577,13 @@ class App:
         except SpotifyError:
             return None
 
+    def _own_order(self, links: list[dict]) -> list[dict]:
+        """Links in the user's saved order; unlisted ones follow in config order."""
+        order = [str(o) for o in (self.cfg.get("order") or [])]
+        rank = {key: n for n, key in enumerate(order)}
+        return sorted(links, key=lambda l: (rank.get(self.link_key(l), len(rank)),
+                                             self.link_key(l)))
+
     def overview(self) -> dict[str, Any]:
         self.refresh()
         links = []
@@ -392,7 +593,8 @@ class App:
                 links.append(self.compare_link(link))
             except Exception as exc:  # noqa: BLE001 - keep the overview alive
                 errors.append({"link": link, "error": f"{type(exc).__name__}: {exc}"})
-        links.sort(key=lambda r: (r["missing"], -r["total"]), reverse=True)
+        # links come back in own order; the UI sorts by the chosen sort option
+        links = self._own_order(links)
         summary = {
             "playlists": len(links),
             "tracks": sum(r["total"] for r in links),
@@ -405,6 +607,9 @@ class App:
             "summary": summary,
             "errors": errors,
             "sources": self.sources_info(),
+            "folders": self.folders(),
+            "sort": self.cfg.get("sort") or {"key": "missing", "dir": "desc"},
+            "order": [str(o) for o in (self.cfg.get("order") or [])],
         }
 
     # -- metadata for the pickers / settings --------------------------------

@@ -151,6 +151,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "status": self.app.spotify_auth.status()})
             elif path == "/api/spotify/refresh":
                 self._spotify_refresh(body)
+            elif path == "/api/spotify/search":
+                self._spotify_search(body)
+            elif path == "/api/spotify/add":
+                self._spotify_add(body)
+            elif path == "/api/extras/ignore":
+                self._extras_ignore(body)
+            elif path == "/api/extras/merge":
+                self._extras_merge(body)
+            elif path == "/api/folders":
+                self._folders_update(body)
+            elif path == "/api/folders/rename":
+                self._folders_rename(body)
+            elif path == "/api/order":
+                self._save_order(body)
+            elif path == "/api/sort":
+                self._save_sort(body)
             else:
                 self._error("unknown endpoint", 404)
         except SpotifyError as exc:
@@ -226,6 +242,102 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"ok": True, "id": pl.id, "name": pl.name, "total": pl.total,
                     "tracks": len(pl.tracks), "fetched_at": pl.fetched_at})
 
+    def _spotify_search(self, body: dict):
+        query = str(body.get("q") or "").strip()
+        if not query:
+            self._json({"ok": True, "results": []})
+            return
+        try:
+            limit = int(body.get("limit") or 10)
+        except (TypeError, ValueError):
+            limit = 10
+        try:
+            results = self.app.search_tracks(query, limit=limit)
+        except SpotifyError as exc:
+            self._json({"ok": False, "error": str(exc), "status": exc.status,
+                        "reason": exc.reason, "results": []})
+            return
+        self._json({"ok": True, "query": query, "results": results})
+
+    def _spotify_add(self, body: dict):
+        playlist_id = str(body.get("playlist_id") or "")
+        track_id = str(body.get("spotify_id") or "")
+        if not playlist_id or not track_id:
+            self._error("playlist_id and spotify_id are required")
+            return
+        try:
+            res = self.app.add_spotify_track(playlist_id, track_id)
+        except SpotifyError as exc:
+            self._json({"ok": False, "error": str(exc), "status": exc.status,
+                        "reason": exc.reason, "retry_after": exc.retry_after})
+            return
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._json({"ok": True, "added": res, "overview": self.app.overview()})
+
+    def _extras_ignore(self, body: dict):
+        try:
+            playlist_id = str(body.get("playlist_id") or "")
+            traktor_key = str(body.get("traktor_key") or "")
+            ignore = bool(body.get("ignore", True))
+            if not playlist_id or not traktor_key:
+                self._error("playlist_id and traktor_key are required")
+                return
+            self.app.ignore_extra(playlist_id, traktor_key, ignore)
+        except KeyError as exc:
+            self._error(str(exc), 404)
+            return
+        self._json({"ok": True, "overview": self.app.overview()})
+
+    def _extras_merge(self, body: dict):
+        try:
+            playlist_id = str(body.get("playlist_id") or "")
+            traktor_key = str(body.get("traktor_key") or "")
+            target = body.get("spotify_id")
+            if not playlist_id or not traktor_key:
+                self._error("playlist_id and traktor_key are required")
+                return
+            self.app.merge_extra(playlist_id, traktor_key, str(target) if target else None)
+        except KeyError as exc:
+            self._error(str(exc), 404)
+            return
+        self._json({"ok": True, "overview": self.app.overview()})
+
+    def _folders_update(self, body: dict):
+        folders = body.get("folders")
+        if not isinstance(folders, list):
+            self._error("folders must be a list")
+            return
+        self.app.folders_update([str(f) for f in folders])
+        self._json({"ok": True, "folders": self.app.folders(), "overview": self.app.overview()})
+
+    def _folders_rename(self, body: dict):
+        old = str(body.get("old") or "")
+        new = str(body.get("new") or "")
+        try:
+            folders = self.app.rename_folder(old, new)
+        except KeyError as exc:
+            self._error(str(exc), 404)
+            return
+        self._json({"ok": True, "folders": folders, "overview": self.app.overview()})
+
+    def _save_order(self, body: dict):
+        order = body.get("order")
+        if not isinstance(order, list):
+            self._error("order must be a list of spotify ids")
+            return
+        self.app.set_order([str(o) for o in order])
+        self._json({"ok": True, "overview": self.app.overview()})
+
+    def _save_sort(self, body: dict):
+        key = str(body.get("key") or "missing")
+        direction = str(body.get("dir") or "desc")
+        if direction not in ("asc", "desc"):
+            direction = "desc"
+        self.app.set_sort(key, direction)
+        self._json({"ok": True, "sort": self.app.cfg.get("sort")})
+
     def _spotify_auth_start(self):
         redirect_uri = self.app.redirect_uri()
         url = self.app.spotify_auth.start(redirect_uri)
@@ -262,13 +374,22 @@ class Handler(BaseHTTPRequestHandler):
             self._error("A Spotify playlist id (or link) is required")
             return
         name = str(link.get("name") or sp.get("name") or sp_id).strip() or sp_id
+        folder = self.app.ensure_folder(str(link.get("folder") or ""))
         new_link = {
             "name": name,
             "spotify": {"id": sp_id, "name": str(sp.get("name") or "")},
             "traktor": str(link.get("traktor") or ""),
+            "folder": folder,
         }
+        # keep manual decisions (merges / ignored extras) when re-saving the link
+        for existing in pls:
+            if self.app.link_key(existing) == sp_id:
+                for keep in ("merges", "ignored_extras"):
+                    if existing.get(keep):
+                        new_link[keep] = existing[keep]
+                break
         for i, existing in enumerate(pls):
-            if self.app.link_key(existing) == self.app.link_key(new_link):
+            if self.app.link_key(existing) == sp_id:
                 pls[i] = new_link
                 break
         else:

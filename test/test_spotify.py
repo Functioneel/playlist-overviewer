@@ -84,9 +84,25 @@ class FakeSpotify:
         self.fail_429_once = False
         self.fail_quota = False
         self.expire_next = False
+        # search catalog: [track dict] with id/name/duration_ms/artists/album
+        self.catalog = [
+            {"id": "cat1", "name": "Lost Track", "duration_ms": 200000,
+             "external_ids": {"isrc": "ZZZZ9999999"},
+             "artists": [{"name": "Artist Z"}], "album": {"name": "Album 3", "images": [{"url": "https://img/cat1.jpg"}]}},
+            {"id": "cat2", "name": "Lost Track (Remix)", "duration_ms": 215000,
+             "external_ids": {"isrc": "YYYY8888888"},
+             "artists": [{"name": "Artist Z"}, {"name": "Artist Q"}],
+             "album": {"name": "Remixes", "images": []}},
+            {"id": "cat3", "name": "Something Else", "duration_ms": 180000,
+             "external_ids": {"isrc": "XXXX7777777"},
+             "artists": [{"name": "Different Artist"}], "album": {"name": "Other", "images": []}},
+        ]
+        self.writes = []          # (method, path, body)
+        self.snapshot = 0
 
     def urlopen(self, req, timeout=30):
         url = req.full_url if hasattr(req, "full_url") else req
+        method = (req.get_method() if hasattr(req, "get_method") else "GET") or "GET"
         self.calls.append(url)
         if "accounts.spotify.com/api/token" in url:
             body = urllib.parse.parse_qs(req.data.decode("ascii")) if getattr(req, "data", None) else {}
@@ -117,12 +133,21 @@ class FakeSpotify:
         q = urllib.parse.parse_qs(parsed.query)
         if path == "/me/playlists":
             return FakeResponse({"items": self.me_playlists, "next": None, "total": len(self.me_playlists)})
+        if path == "/search":
+            query = (q.get("q") or [""])[0].lower()
+            words = [w for w in query.replace("-", " ").split() if w]
+            hits = [t for t in self.catalog
+                    if not words or any(w in (t["name"] + " " + " ".join(a["name"] for a in t["artists"])).lower() for w in words)]
+            hits = [dict(t, id=t["id"], uri="spotify:track:" + t["id"], type="track", is_local=False) for t in hits]
+            return FakeResponse({"tracks": {"items": hits, "total": len(hits), "limit": 10, "offset": 0}})
         if path.startswith("/playlists/"):
             parts = path.split("/")
             pid = parts[2]
             if pid not in self.playlists:
                 raise urllib.error.HTTPError(url, 404, "Not Found", {},
                                              io.BytesIO(b'{"error":{"status":404,"message":"Not found"}}'))
+            if len(parts) == 4 and parts[3] == "items" and method in ("POST", "DELETE"):
+                return self._playlist_write(url, pid, method, req)
             if len(parts) == 3:
                 pl = dict(self.playlists[pid])
                 pl["id"] = pid
@@ -131,6 +156,29 @@ class FakeSpotify:
                 pl = self.items[pid]
                 return FakeResponse({"items": pl, "total": len(pl), "limit": 100, "offset": 0, "next": None})
         raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"{}"))
+
+    def _playlist_write(self, url, pid, method, req):
+        try:
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+        except (ValueError, AttributeError):
+            body = {}
+        self.writes.append((method, pid, body))
+        self.snapshot += 1
+        if method == "POST":
+            for uri in body.get("uris") or []:
+                track_id = uri.split(":")[-1]
+                src = next((t for t in self.catalog if t["id"] == track_id), None)
+                if src is None:
+                    raise urllib.error.HTTPError(url, 400, "Bad Request", {},
+                                                 io.BytesIO(b'{"error":{"status":400,"message":"Invalid track uri"}}'))
+                self.items[pid].append({"is_local": False, "item": dict(src)})
+            return FakeResponse({"snapshot_id": f"snap{self.snapshot}"}, 201)
+        # DELETE: remove by uri
+        items = self.items[pid]
+        uris = {i.get("uri") for i in (body.get("items") or []) if isinstance(i, dict)}
+        if uris:
+            self.items[pid] = [it for it in items if ("spotify:track:" + str((it.get("item") or {}).get("id"))) not in uris]
+        return FakeResponse({"snapshot_id": f"snap{self.snapshot}"})
 
 
 class SpotifyTests(unittest.TestCase):
@@ -335,6 +383,68 @@ class SpotifyTests(unittest.TestCase):
         with self.assertRaises(spotify.SpotifyError) as ctx:
             self.client.fetch_playlist("nope", use_cache=False)
         self.assertEqual(ctx.exception.status, 404)
+
+    def test_search_tracks(self):
+        self._authorize()
+        res = self.client.search_tracks("Lost Track")
+        self.assertEqual([r["spotify_id"] for r in res], ["cat1", "cat2"])
+        self.assertEqual(res[0]["title"], "Lost Track")
+        self.assertEqual(res[0]["artist"], "Artist Z")
+        self.assertEqual(res[0]["image"], "https://img/cat1.jpg")
+        self.assertEqual(res[1]["artist"], "Artist Z, Artist Q")
+        self.assertEqual(res[0]["uri"], "spotify:track:cat1")
+        # empty query -> no API call
+        before = len(self.fake.calls)
+        self.assertEqual(self.client.search_tracks("   "), [])
+        self.assertEqual(len(self.fake.calls), before)
+
+    def test_album_image_in_items(self):
+        self._authorize()
+        pl = self.client.fetch_playlist("plA", use_cache=False)
+        # fake items have no album images -> empty strings, key still present
+        self.assertIn("image", pl.tracks[0])
+
+    def test_add_tracks_to_playlist(self):
+        self._authorize()
+        snap = self.client.add_tracks_to_playlist("plA", ["spotify:track:cat2"])
+        self.assertTrue(snap.startswith("snap"))
+        self.assertEqual(self.fake.writes[-1][0], "POST")
+        self.assertEqual(self.fake.writes[-1][2]["uris"], ["spotify:track:cat2"])
+        # the playlist now contains the added track
+        fresh = self.client.fetch_playlist("plA", use_cache=False)
+        self.assertIn("cat2", [t["spotify_id"] for t in fresh.tracks])
+
+    def test_add_tracks_respects_api_batch_limit(self):
+        self._authorize()
+        uris = [f"spotify:track:cat1" for _ in range(150)]
+        self.client.add_tracks_to_playlist("plA", uris)
+        posts = [w for w in self.fake.writes if w[0] == "POST"]
+        self.assertEqual([len(p[2]["uris"]) for p in posts], [100, 50])
+
+    def test_remove_tracks_from_playlist(self):
+        self._authorize()
+        self.client.remove_tracks_from_playlist("plA", ["spotify:track:sp2"])
+        self.assertEqual(self.fake.writes[-1][0], "DELETE")
+        self.assertEqual(self.fake.writes[-1][2]["items"], [{"uri": "spotify:track:sp2"}])
+        fresh = self.client.fetch_playlist("plA", use_cache=False)
+        self.assertNotIn("sp2", [t["spotify_id"] for t in fresh.tracks])
+
+    def test_add_track_error_reports_permission(self):
+        self._authorize()
+
+        def forbidden(req, timeout=30):
+            if "api.spotify.com" in req.full_url and req.get_method() == "POST":
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {},
+                                             io.BytesIO(b'{"error":{"status":403,"message":"Permissions missing for this action"}}'))
+            return self.fake.urlopen(req, timeout)
+        spotify.urllib.request.urlopen = forbidden
+        with self.assertRaises(spotify.SpotifyError) as ctx:
+            self.client.add_tracks_to_playlist("plA", ["spotify:track:cat1"])
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_scopes_include_modify(self):
+        self.assertIn("playlist-modify-private", spotify.SCOPES)
+        self.assertIn("playlist-modify-public", spotify.SCOPES)
 
     def test_parse_playlist_id(self):
         pid = "abcdefghijklmnopqrstuv12"
