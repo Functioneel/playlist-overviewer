@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import spotify_folders
+import traktor_import
 from match import build_title_index, match_tracks
 from parse import (
     SpotifyPlaylist,
@@ -473,6 +474,174 @@ class App:
         nml = self.cfg.get("traktor_nml", "")
         return os.path.dirname(nml) if nml else ""
 
+    # -- import downloaded files into Traktor ----------------------------------
+    AUDIO_EXTS = (".aiff", ".aif", ".flac", ".wav", ".mp3", ".m4a", ".ogg", ".opus",
+                  ".wma", ".mp4")
+
+    def collection_file_keys(self) -> set[str]:
+        """Primary keys (VOLUME+DIR+FILE, lowercased) of the current collection."""
+        st = self._state()
+        lib = st.library
+        if lib is None:
+            return set()
+        return {t.key.lower() for t in lib.collection.values() if t.key}
+
+    @staticmethod
+    def _files_snapshot(cwd: str) -> set[str]:
+        """The audio file paths under *cwd* (recursive) right now."""
+        out: set[str] = set()
+        if not cwd or not os.path.isdir(cwd):
+            return out
+        for root, _dirs, files in os.walk(cwd):
+            for name in files:
+                if name.lower().endswith(App.AUDIO_EXTS):
+                    out.add(os.path.normcase(os.path.join(root, name)))
+        return out
+
+    @staticmethod
+    def _track_match_text(text: str) -> str:
+        """Comparable text for a file/folder/track name: fold, artists, punctuation."""
+        from match import fold
+        t = fold(text or "")
+        for sep in (",", "&", " x ", " feat", " ft.", " ft ", " with ", " vs ", " / ", "+"):
+            t = t.replace(sep, " ")
+        from match import title_key
+        return title_key(t).replace(" ", "")
+
+    def _track_name_matches(self, title: str, artist: str, track: dict) -> bool:
+        """Does a file/folder name contain enough of the Spotify track's title/artist?"""
+        from match import title_base, title_key
+        name = title_key(title)
+        if not name:
+            return False
+        want_title = title_key(track.get("title") or "")
+        want_base = title_base(track.get("title") or "") or want_title
+        only_first_artist = first_artist(track.get("artist") or "")
+        want_artist = title_key(only_first_artist)
+        # the title (or its base form) has to appear in the name
+        if want_title and want_title in name:
+            title_ok = True
+        elif want_base and want_base in name:
+            title_ok = True
+        else:
+            # tolerate the title being split by the dash-separated artist prefix
+            compact = name.replace(" ", "")
+            title_ok = bool(want_base) and want_base.replace(" ", "") in compact
+        if not title_ok:
+            return False
+        # when the track has an artist, require at least a hint of it
+        if want_artist:
+            artist_words = [w for w in want_artist.split() if len(w) >= 3]
+            if artist_words and not any(w in name for w in artist_words):
+                return False
+        return True
+
+    def find_downloaded_files(self, link: dict, track: dict, cwd: str = "",
+                              before: set[str] | None = None) -> list[str]:
+        """Locate the file(s) downloaded for *track* in the playlist's folder.
+
+        Looks for audio files in the playlist's folder (``cwd``, recursive)
+        whose path (file name and parent folder names) matches the track's
+        title/artist.  Files that were not there before the command ran win;
+        files that are already in the Traktor collection are skipped unless
+        they were just created.
+        """
+        cwd = cwd or self.playlist_file_dir(link)
+        if not cwd or not os.path.isdir(cwd):
+            return []
+        coll = self.collection_file_keys()
+        before = before or set()
+        hits: list[tuple[int, str]] = []
+        for root, _dirs, files in os.walk(cwd):
+            for name in files:
+                if not name.lower().endswith(self.AUDIO_EXTS):
+                    continue
+                path = os.path.join(root, name)
+                norm = os.path.normcase(path)
+                is_new = norm not in before
+                # a brand-new file still in the collection (the previous run
+                # added it / Traktor saw it) may be added to the playlist
+                if not is_new and self._collection_key(path) in coll:
+                    continue
+                rel = os.path.relpath(path, cwd)
+                ctx = os.path.join(os.path.dirname(rel), os.path.splitext(name)[0])
+                if self._track_name_matches(ctx, "", track):
+                    hits.append((0 if is_new else 1, path))
+        hits.sort()
+        return [p for _rank, p in hits]
+
+    @staticmethod
+    def _collection_key(path: str) -> str:
+        from traktor_import import primary_key
+        return primary_key(path).lower()
+
+    def plan_traktor_import(self, job_id: str) -> dict:
+        """What importing the job's downloaded file into its Traktor playlist would do."""
+        job = self.get_job(job_id)
+        if job is None:
+            raise KeyError("job not found")
+        link = self._find_link(job.get("playlist_id") or "")
+        track = job.get("_track") or {"title": job.get("title") or "",
+                                      "artist": job.get("artist") or ""}
+        before = job.get("_before") or set()
+        files = self.find_downloaded_files(link, track, job.get("cwd") or "", before)
+        traktor_path = str(link.get("traktor") or "")
+        out = traktor_import.plan_import(self.cfg.get("traktor_nml", ""), traktor_path, files)
+        out["job_id"] = job_id
+        out["files"] = files
+        out["traktor_playlist"] = traktor_path
+        out["traktor_open"] = self.traktor_running()
+        return out
+
+    @staticmethod
+    def traktor_running() -> bool:
+        """True when a Traktor process is running (it would overwrite the NML on exit)."""
+        if os.name != "nt":
+            return False
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq Traktor.exe", "/NH"],
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
+        except Exception:  # noqa: BLE001 - best effort
+            return False
+        return "traktor.exe" in out.lower()
+
+    def import_job_to_traktor(self, job_id: str, files: list[str] | None = None) -> dict:
+        """Add the job's downloaded file(s) to the link's Traktor playlist.
+
+        Edits collection.nml (with a backup first).  Refuses while Traktor is
+        running.  After the write the library is re-read so the track shows
+        up as matched in the comparison.
+        """
+        job = self.get_job(job_id)
+        if job is None:
+            raise KeyError("job not found")
+        link = self._find_link(job.get("playlist_id") or "")
+        traktor_path = str(link.get("traktor") or "")
+        track = job.get("_track") or {"title": job.get("title") or "",
+                                      "artist": job.get("artist") or ""}
+        if files is None:
+            files = self.find_downloaded_files(link, track, job.get("cwd") or "",
+                                               job.get("_before") or set())
+        if self.traktor_running():
+            raise ValueError("Traktor is open — close Traktor first (it rewrites collection.nml on exit)")
+        nml = self.cfg.get("traktor_nml", "")
+        if not nml or not os.path.isfile(nml):
+            raise ValueError("collection.nml not found (set it in Settings)")
+        if not traktor_path:
+            raise ValueError("This link has no Traktor playlist")
+        res = traktor_import.import_files(nml, traktor_path, list(files), track=track)
+        if res.get("error"):
+            raise ValueError(res["error"])
+        res["job_id"] = job_id
+        res["traktor_playlist"] = traktor_path
+        # re-read the collection so the comparison picks up the new tracks
+        self.refresh(force=True)
+        # the job no longer needs its "before" snapshot for this file
+        res["traktor_open"] = False
+        return res
+
     def _command_template(self, link: dict) -> str:
         tpl = (link.get("command") or self.cfg.get("command") or "").strip()
         return str(tpl)
@@ -528,37 +697,24 @@ class App:
         cwd = self.playlist_file_dir(link)
         if cwd and not os.path.isdir(cwd):
             cwd = ""
+        # where this track's downloaded file is looked for (import to Traktor)
+        try:
+            before = self.collection_file_keys()
+        except Exception:  # noqa: BLE001 - the job must not fail on this
+            before = None
         cmdline = subprocess.list2cmdline(argv)
         job = self._new_job(spotify_id, spotify_track_id, title, artist, cmdline, argv, cwd,
                             values["link"])
-        kwargs: dict[str, Any] = {
-            "cwd": cwd or None,
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "bufsize": 1,
-        }
-        if os.name == "nt":
-            # no flashing console window; output goes to our pipe
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.Popen(argv, **kwargs)
-        except FileNotFoundError:
-            self._fail_job(job["id"], f"Command not found: {argv[0]}")
-            raise ValueError(f"Command not found: {argv[0]}") from None
-        except OSError as exc:
-            self._fail_job(job["id"], f"Could not run command: {exc}")
-            raise ValueError(f"Could not run command: {exc}") from None
-        job["pid"] = proc.pid
-        job["_proc"] = proc
-        reader = threading.Thread(target=self._read_job_output, args=(job["id"], proc),
-                                  daemon=True)
-        reader.start()
-        return {"ok": True, "job_id": job["id"], "pid": proc.pid, "command": cmdline,
-                "argv": argv, "cwd": cwd, "link": values["link"],
+        # remembered for the "add to Traktor" step after the command finished
+        job["_track"] = {"title": title, "artist": artist, "duration_ms": int(
+            (track.duration_ms if track else 0) or 0)}
+        job["_before"] = self._files_snapshot(cwd) if cwd else set()
+        job["_before_collection"] = before
+        # Only one command runs at a time: start it now if nothing is running,
+        # otherwise it waits in the queue (status "queued") until it is its turn.
+        self._start_or_queue_locked(job)
+        return {"ok": True, "job_id": job["id"], "pid": job.get("pid"),
+                "command": cmdline, "argv": argv, "cwd": cwd, "link": values["link"],
                 "spotify_id": spotify_track_id, "status": job["status"],
                 "job": self._job_public(job)}
 
@@ -584,9 +740,10 @@ class App:
                 "cwd": cwd,
                 "link": link,
                 "pid": None,
-                "status": "running",      # running | done | failed
+                # queued -> running -> done | failed
+                "status": "queued",
                 "returncode": None,
-                "started_at": time.time(),
+                "started_at": None,
                 "ended_at": None,
                 "output": [],             # captured stdout+stderr lines
                 "error": "",
@@ -595,13 +752,80 @@ class App:
             del jobs[self.JOB_HISTORY_LIMIT:]
             return job
 
+    def _start_or_queue_locked(self, job: dict) -> bool:
+        """Start *job* unless another command is running (then queue it).
+
+        Must be called with ``self._lock`` held.  Returns True when the job
+        was started now, False when it is queued.
+        """
+        running = [j for j in (getattr(self, "_jobs", []) or [])
+                   if j["status"] == "running"]
+        if running:
+            job["status"] = "queued"
+            return False
+        self._start_job_locked(job)
+        return True
+
+    def _start_job_locked(self, job: dict) -> None:
+        """Spawn the process for a job.  Call with ``self._lock`` held."""
+        argv = job["argv"]
+        cwd = job.get("cwd") or ""
+        kwargs: dict[str, Any] = {
+            "cwd": cwd or None,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            # no flashing console window; output goes to our pipe
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        job["started_at"] = time.time()
+        try:
+            proc = subprocess.Popen(argv, **kwargs)
+        except FileNotFoundError:
+            job["status"] = "failed"
+            job["error"] = f"Command not found: {argv[0]}"
+            job["ended_at"] = time.time()
+            job["output"].append(job["error"])
+            self._pump_queue_locked()
+            return
+        except OSError as exc:
+            job["status"] = "failed"
+            job["error"] = f"Could not run command: {exc}"
+            job["ended_at"] = time.time()
+            job["output"].append(job["error"])
+            self._pump_queue_locked()
+            return
+        job["pid"] = proc.pid
+        job["status"] = "running"
+        job["_proc"] = proc
+        reader = threading.Thread(target=self._read_job_output, args=(job["id"], proc),
+                                  daemon=True)
+        reader.start()
+
+    def _pump_queue_locked(self) -> None:
+        """Start the next queued job if no command is running.  Lock held."""
+        jobs = getattr(self, "_jobs", []) or []
+        if any(j["status"] == "running" for j in jobs):
+            return
+        queued = [j for j in jobs if j["status"] == "queued"]
+        if not queued:
+            return
+        # jobs are newest first: the oldest queued job runs next (FIFO)
+        self._start_job_locked(queued[-1])
+
     def _fail_job(self, job_id: str, message: str) -> None:
         job = self.get_job(job_id)
         if job is not None:
-            job["status"] = "failed"
-            job["error"] = message
-            job["ended_at"] = time.time()
-            job["output"].append(message)
+            with self._lock:
+                job["status"] = "failed"
+                job["error"] = message
+                job["ended_at"] = time.time()
+                job["output"].append(message)
 
     def _read_job_output(self, job_id: str, proc) -> None:
         job = self.get_job(job_id)
@@ -633,6 +857,8 @@ class App:
                     proc.stdout.close()
             except OSError:
                 pass
+            with self._lock:
+                self._pump_queue_locked()
 
     @staticmethod
     def _job_public(job: dict) -> dict:

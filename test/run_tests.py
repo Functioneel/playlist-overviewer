@@ -19,7 +19,8 @@ for p in (SRC, HERE):
 def main() -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for name in ("test_spotify", "test_server", "test_parse_match", "test_folders"):
+    for name in ("test_spotify", "test_server", "test_parse_match", "test_folders",
+                 "test_traktor_import"):
         suite.addTests(loader.loadTestsFromName(name))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1

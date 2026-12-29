@@ -752,10 +752,111 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual(marker["argv"], ["x"])
 
     def test_missing_exe_reports_error(self):
+        # the job is created (and queued then started); the command runs into
+        # "not found" inside the job — it never raises
         self.app.cfg["command"] = "definitely-not-a-real-exe-xyz.exe {link}"
-        with self.assertRaises(ValueError) as ctx:
-            self.app.run_command("plA", "spMissing")
-        self.assertIn("not found", str(ctx.exception).lower())
+        res = self.app.run_command("plA", "spMissing")
+        self.assertTrue(res["ok"])
+        job = self.app.get_job(res["job_id"])
+        for _ in range(100):
+            if job["status"] in ("done", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("not found", job["error"].lower())
+
+    # -- one command at a time (queue) ----------------------------------------
+    def test_commands_do_not_run_at_the_same_time(self):
+        # two long-ish commands: the second waits until the first has finished
+        code = ("import time;print('start');time.sleep(0.5);print('end')")
+        self.app.cfg["command"] = self._print_command(code)
+        r1 = self.app.run_command("plA", "spMissing")
+        r2 = self.app.run_command("plA", "spMulti")
+        self.assertEqual(r1["status"], "running")
+        self.assertEqual(r2["status"], "queued")
+        # only one process is running at any time
+        end = time.time() + 10
+        while time.time() < end:
+            jobs = {j["id"]: j for j in self.app.list_jobs()}
+            running = [j for j in jobs.values() if j["status"] == "running"]
+            self.assertLessEqual(len(running), 1)
+            if all(jobs[jid]["status"] in ("done", "failed") for jid in (r1["job_id"], r2["job_id"])):
+                break
+            time.sleep(0.03)
+        j1 = self.app.get_job(r1["job_id"])
+        j2 = self.app.get_job(r2["job_id"])
+        self.assertEqual(j1["status"], "done")
+        self.assertEqual(j2["status"], "done")
+        self.assertEqual(j1["output"], ["start", "end"])
+        self.assertEqual(j2["output"], ["start", "end"])
+        # the second only started after the first was done
+        self.assertGreaterEqual(j2["started_at"], j1["ended_at"])
+        self.assertGreater(j1["ended_at"], j1["started_at"])
+
+    def test_queue_runs_jobs_in_order(self):
+        self.app.cfg["command"] = self._print_command("import time;time.sleep(0.05);print('ok')")
+        results = [self.app.run_command("plA", "spMissing") for _ in range(4)]
+        self.assertEqual(results[0]["status"], "running")
+        self.assertEqual([r["status"] for r in results[1:]], ["queued"] * 3)
+        for r in results:
+            self._wait_job(r["job_id"])
+        starts = [self.app.get_job(r["job_id"])["started_at"] for r in results]
+        self.assertEqual(starts, sorted(starts))     # FIFO
+        ends = [self.app.get_job(r["job_id"])["ended_at"] for r in results]
+        self.assertEqual(ends, sorted(ends))
+
+    def test_queue_continues_after_a_failed_command(self):
+        code = "import sys;print('bad');sys.exit(2)"
+        self.app.cfg["command"] = self._print_command(code)
+        r1 = self.app.run_command("plA", "spMissing")
+        self.app.cfg["command"] = self._print_command("import time;print('second')")
+        r2 = self.app.run_command("plA", "spMulti")
+        self.assertEqual(r2["status"], "queued")
+        self._wait_job(r1["job_id"])
+        j2 = self._wait_job(r2["job_id"])
+        self.assertEqual(j2["status"], "done")
+        self.assertEqual(j2["output"], ["second"])
+
+    def test_queue_http_status(self):
+        code = "import time;time.sleep(0.4);print('ok')"
+        httpd = server_mod.make_server(0, self.cfg_path)
+        httpd.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        httpd.app.cfg["playlists"] = self.app.cfg["playlists"]
+        httpd.app.cfg["command"] = self._print_command(code)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            def post(spotify_id):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/run",
+                    data=json.dumps({"playlist_id": "plA", "spotify_id": spotify_id}).encode(),
+                    headers={"Content-Type": "application/json"}, method="POST")
+                with _local_open(req) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            a = post("spMissing")
+            b = post("spMulti")
+            self.assertEqual(a["status"], "running")
+            self.assertEqual(b["status"], "queued")
+            self.assertIsNone(b["pid"])
+            with _local_open(f"http://127.0.0.1:{port}/api/queue") as r:
+                queue = json.loads(r.read().decode("utf-8"))
+            statuses = {j["id"]: j["status"] for j in queue["jobs"]}
+            self.assertEqual(statuses[a["job_id"]], "running")
+            self.assertEqual(statuses[b["job_id"]], "queued")
+            for jid in (a["job_id"], b["job_id"]):
+                for _ in range(100):
+                    with _local_open(f"http://127.0.0.1:{port}/api/job?id={jid}") as r:
+                        job = json.loads(r.read().decode("utf-8"))["job"]
+                    if job["status"] in ("done", "failed"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(job["status"], "done")
+                self.assertEqual(job["output"], ["ok"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
     def test_no_command_raises(self):
         self.app.cfg["command"] = ""
@@ -833,7 +934,7 @@ class RunCommandTests(unittest.TestCase):
         end = time.time() + timeout
         while time.time() < end:
             job = self.app.get_job(job_id)
-            if job is not None and job["status"] != "running":
+            if job is not None and job["status"] in ("done", "failed"):
                 return job
             time.sleep(0.05)
         raise AssertionError("job did not finish")
@@ -913,6 +1014,116 @@ class RunCommandTests(unittest.TestCase):
             # unknown job -> 404
             try:
                 _local_open(base + "/api/job?id=nope")
+                self.fail("expected 404")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 404)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # -- import the downloaded file into the Traktor playlist --------------------
+    def test_import_downloaded_file_into_traktor_playlist(self):
+        # the "downloader": creates a file named after the track in the cwd
+        # (_print_command appends {link} as the last argument, so write the file
+        # from a fixed literal name)
+        fname = "Some Missing Song - Artist X.aiff"
+        code = (f"import os;open({fname!r},'wb').write(b'x');print('ok')")
+        self.app.cfg["command"] = self._print_command(code)
+        res = self.app.run_command("plA", "spMissing")
+        job = self._wait_job(res["job_id"])
+        self.assertEqual(job["status"], "done")
+
+        plan = self.app.plan_traktor_import(res["job_id"])
+        self.assertEqual(plan["error"], "")
+        self.assertEqual(len(plan["added"]), 1)
+        self.assertTrue(plan["added"][0]["path"].lower().endswith(fname.lower()))
+        self.assertEqual(plan["traktor_playlist"], "Big List / List")
+
+        # load the collection once so the "before" comparison is real
+        self.app.refresh(force=True)
+        before = self.app.overview()
+        link = before["links"][0]
+        self.assertEqual(link["traktor"]["tracks"], 4)
+        missing_before = {m["spotify"]["title"] for m in link["missing_rows"]}
+        self.assertIn("Some Missing Song", missing_before)
+        extra_before = link["extra_count"]
+
+        ok = self.app.import_job_to_traktor(res["job_id"])
+        self.assertEqual(ok["error"], "")
+        self.assertEqual(ok["added_count"], 1)
+        self.assertTrue(os.path.isfile(ok["backup"]))
+
+        after = self.app.overview()["links"][0]
+        # the new track is in the Traktor playlist: the playlist grew by one and
+        # the track is no longer missing from the Spotify playlist
+        self.assertEqual(after["traktor"]["tracks"], 5)
+        missing_after = {m["spotify"]["title"] for m in after["missing_rows"]}
+        self.assertNotIn("Some Missing Song", missing_after)
+        self.assertEqual(len(missing_after), len(missing_before) - 1)
+        # the new track is in the Traktor playlist: 5 tracks there now
+        self.assertEqual(after["traktor"]["tracks"], 5)
+        # importing again does nothing (never duplicated)
+        again = self.app.import_job_to_traktor(res["job_id"])
+        self.assertEqual(again["added_count"], 0)
+        self.assertEqual(again["added_to_playlist_count"], 0)
+        self.assertEqual(len(again["already_in_playlist"]), 1)
+
+    def test_import_refuses_while_traktor_is_open(self):
+        code = "print('ok')"
+        self.app.cfg["command"] = self._print_command(code)
+        res = self.app.run_command("plA", "spMissing")
+        self._wait_job(res["job_id"])
+        orig = app_mod.App.traktor_running
+        app_mod.App.traktor_running = staticmethod(lambda: True)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                self.app.import_job_to_traktor(res["job_id"])
+            self.assertIn("Traktor", str(ctx.exception))
+        finally:
+            app_mod.App.traktor_running = orig
+
+    def test_import_http_endpoint(self):
+        fname = "Some Missing Song - Artist X.aiff"
+        code = (f"import os;open({fname!r},'wb').write(b'x');print('ok')")
+        httpd = server_mod.make_server(0, self.cfg_path)
+        httpd.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        httpd.app.cfg["playlists"] = self.app.cfg["playlists"]
+        httpd.app.cfg["command"] = self._print_command(code)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def post(path, body):
+            req = urllib.request.Request(
+                base + path, data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with _local_open(req) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        try:
+            run = post("/api/run", {"playlist_id": "plA", "spotify_id": "spMissing"})
+            job_id = run["job_id"]
+            for _ in range(100):
+                with _local_open(base + "/api/job?id=" + job_id) as r:
+                    job = json.loads(r.read().decode("utf-8"))["job"]
+                if job["status"] == "done":
+                    break
+                time.sleep(0.05)
+            plan = post("/api/traktor/import", {"job_id": job_id})
+            self.assertTrue(plan["ok"], plan)
+            self.assertEqual(len(plan["added"]), 1)
+            applied = post("/api/traktor/import", {"job_id": job_id, "apply": True,
+                                                   "files": [plan["added"][0]["path"]]})
+            self.assertTrue(applied["ok"], applied)
+            self.assertEqual(applied["added_count"], 1)
+            link = applied["overview"]["links"][0]
+            self.assertEqual(link["traktor"]["tracks"], 5)
+            self.assertNotIn("Some Missing Song",
+                             {m["spotify"]["title"] for m in link["missing_rows"]})
+            # unknown job -> 404
+            try:
+                post("/api/traktor/import", {"job_id": "nope"})
                 self.fail("expected 404")
             except urllib.error.HTTPError as exc:
                 self.assertEqual(exc.code, 404)

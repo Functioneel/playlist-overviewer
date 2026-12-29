@@ -114,7 +114,7 @@ class Handler(BaseHTTPRequestHandler):
                                        refresh=query.get("refresh", [""])[0] == "1")
             elif path == "/api/spotify/folders":
                 self._spotify_folders(refresh=query.get("refresh", [""])[0] == "1")
-            elif path == "/api/jobs":
+            elif path in ("/api/jobs", "/api/queue"):
                 self._json({"ok": True, "jobs": self.app.list_jobs()})
             elif path == "/api/job":
                 job = self.app.get_job(query.get("id", [""])[0])
@@ -179,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._save_missing_height(body)
             elif path == "/api/run":
                 self._run_command(body)
+            elif path == "/api/traktor/import":
+                self._traktor_import(body)
             elif path == "/api/commands/save":
                 self._command_save(body)
             elif path == "/api/commands/delete":
@@ -397,6 +399,24 @@ class Handler(BaseHTTPRequestHandler):
             self._error(str(exc), 404)
             return
         self._json({**res, "state": self.app.sources_info()})
+
+    def _traktor_import(self, body: dict):
+        """What would be imported for a finished job (plan) or import it."""
+        job_id = str(body.get("job_id") or "")
+        if not job_id:
+            self._error("job_id is required")
+            return
+        try:
+            if body.get("apply"):
+                ok = self.app.import_job_to_traktor(
+                    job_id, [str(f) for f in body.get("files") or []] or None)
+                self._json({**ok, "ok": True, "overview": self.app.overview()})
+            else:
+                self._json({"ok": True, **self.app.plan_traktor_import(job_id)})
+        except KeyError as exc:
+            self._error(str(exc), 404)
+        except ValueError as exc:
+            self._json({"ok": False, "error": str(exc)})
 
     def _run_command(self, body: dict):
         playlist_id = str(body.get("playlist_id") or "")

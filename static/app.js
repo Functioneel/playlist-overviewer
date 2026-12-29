@@ -144,6 +144,27 @@ function linkKey(l) {
   return (l.spotify && l.spotify.id) || "";
 }
 
+/* checked missing tracks (waiting to be run), per playlist:
+   state.checked[key] = Set of spotify track ids */
+function checkedSet(key) {
+  if (!state.checked) state.checked = {};
+  if (!state.checked[key]) state.checked[key] = new Set();
+  return state.checked[key];
+}
+function cssEsc(v) {
+  return (window.CSS && CSS.escape) ? CSS.escape(v) : String(v).replace(/["\\]/g, "\\$&");
+}
+function checkedCount(key) { return checkedSet(key).size; }
+function jobKey(job) { return `${job && job.playlist_id || ""}|${job && job.spotify_id || ""}`; }
+/* jobs still waiting/running (key -> job), so rows can show their state */
+function activeJobKeys() {
+  const m = new Map();
+  for (const j of state.jobs || []) {
+    if (j.status === "running" || j.status === "queued") m.set(jobKey(j), j);
+  }
+  return m;
+}
+
 /* thumbnail + title/artist row for a missing Spotify track */
 function missingRow(m, openKey) {
   const sp = m.spotify || {};
@@ -154,12 +175,16 @@ function missingRow(m, openKey) {
   const runBtn = sp.spotify_id && openKey
     ? `<button class="miss-run" data-run="${esc(sp.spotify_id)}" data-run-link="${esc(openKey)}" title="${esc(commandLabel())}">▶</button>`
     : "";
-  return `<div class="miss-row" title="${esc(sp.artist || "")} – ${esc(sp.title || "")}" ${openKey ? `data-open="${esc(openKey)}"` : ""}>
-      ${thumb}
+  const cb = sp.spotify_id && openKey
+    ? `<input type="checkbox" class="miss-check" data-check="${esc(sp.spotify_id)}" data-check-link="${esc(openKey)}" title="Select for running" ${checkedSet(openKey).has(sp.spotify_id) ? "checked" : ""}>`
+    : "";
+  return `<div class="miss-row" title="${esc(sp.artist || "")} – ${esc(sp.title || "")}" ${openKey ? `data-open="${esc(openKey)}"` : ""} ${sp.spotify_id && openKey ? `data-missing-id="${esc(sp.spotify_id)}" data-missing-link="${esc(openKey)}"` : ""}>
+      ${cb}${thumb}
       <div class="miss-text">
         <div class="miss-title">${esc(sp.title || "")}</div>
         <div class="miss-artist">${esc(sp.artist || "")}</div>
       </div>
+      <span class="miss-state" hidden></span>
       ${runBtn}
     </div>`;
 }
@@ -170,8 +195,10 @@ function commandLabel() {
   return cmd ? "Run: " + cmd : "Run command for this track (configure it in Settings)";
 }
 
-/* run the configured command for a missing track (link + track id) */
-async function runTrackCommand(linkKeyValue, spotifyId, btn) {
+/* run the active command for missing tracks, one at a time.  The server
+   queues them: only one command runs, the rest wait (status "queued") and
+   start in order as soon as the previous one finishes. */
+async function runTrackCommand(linkKeyValue, spotifyIds, btn) {
   const cmd = (state.sources && state.sources.command) || "";
   if (!cmd) {
     toast("No command configured — set it in Settings → Missing-track command", true);
@@ -179,25 +206,34 @@ async function runTrackCommand(linkKeyValue, spotifyId, btn) {
     if (el) { $("#settings").scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
     return;
   }
+  const ids = (Array.isArray(spotifyIds) ? spotifyIds : [spotifyIds]).filter(Boolean);
+  if (!ids.length) return;
   if (btn) { btn.disabled = true; btn.classList.add("running"); }
-  try {
-    const res = await api("/api/run", { method: "POST", body: JSON.stringify({
-      playlist_id: linkKeyValue, spotify_id: spotifyId,
-    }) });
-    if (!res.ok) {
-      toast(res.error || "Could not run the command", true);
-    } else {
-      toast(`Started: ${res.command}` + (res.cwd ? `  (in ${res.cwd})` : ""), false);
-      if (res.job_id) {
-        await refreshJobs();
-        openRunPanel(res.job_id);
-      }
-    }
-  } catch (e) {
-    toast(e.message, true);
-  } finally {
-    if (btn && btn.isConnected) { btn.disabled = false; btn.classList.remove("running"); }
+  let started = 0; let queued = 0; let firstJobId = null; let lastJob = null; let error = "";
+  for (const spotifyId of ids) {
+    try {
+      const res = await api("/api/run", { method: "POST", body: JSON.stringify({
+        playlist_id: linkKeyValue, spotify_id: spotifyId,
+      }) });
+      if (!res.ok) { error = res.error || "Could not run the command"; break; }
+      started++;
+      if (res.status === "queued") queued++;
+      if (!firstJobId) firstJobId = res.job_id;
+      lastJob = res;
+    } catch (e) { error = e.message; break; }
   }
+  if (btn && btn.isConnected) { btn.disabled = false; btn.classList.remove("running"); }
+  if (error && !started) { toast(error, true); return; }
+  if (started === 1 && lastJob) {
+    if (lastJob.status === "queued") toast(`Queued: ${lastJob.command}`);
+    else toast(`Started: ${lastJob.command}` + (lastJob.cwd ? `  (in ${lastJob.cwd})` : ""), false);
+  } else if (started > 0) {
+    toast(`${started} track${started === 1 ? "" : "s"} ${queued === started ? "queued" : "queued / started"} — one command runs at a time` +
+      (error ? ` · stopped at: ${error}` : ""), !!error);
+  }
+  await refreshJobs();
+  refreshMissingStates();
+  if (firstJobId) openRunPanel(firstJobId);
 }
 
 /* ---- command output panel (jobs) ---- */
@@ -212,22 +248,35 @@ async function refreshJobs() {
   return state.jobs;
 }
 
+function runningJob() { return (state.jobs || []).find(j => j.status === "running") || null; }
+function queuedJobs() { return (state.jobs || []).filter(j => j.status === "queued"); }
+
+/* is any job still running or queued?  keep polling while so */
+function anyJobRunning() { return (state.jobs || []).some(j => j.status === "running" || j.status === "queued"); }
+
 function updateOutputButton() {
   const jobs = state.jobs || [];
   const btn = $("#btn-output");
   const badge = $("#run-badge");
   if (!btn) return;
   btn.hidden = !jobs.length;
-  const running = jobs.filter(j => j.status === "running").length;
+  const active = jobs.filter(j => j.status === "running" || j.status === "queued").length;
   if (badge) {
-    badge.hidden = !running;
-    badge.textContent = running ? String(running) : "";
+    badge.hidden = !active;
+    badge.textContent = active ? String(active) : "";
   }
+  // while anything is active, poll until everything has finished so the
+  // queue keeps moving in this tab even when a different job is selected
+  if (anyJobRunning()) startJobPoll(); else stopJobPoll();
 }
 
 function jobStatusText(job) {
   if (!job) return "";
   if (job.status === "running") return "running…";
+  if (job.status === "queued") {
+    const idx = queuedJobs().map(j => j.id).indexOf(job.id);
+    return `queued${idx >= 0 ? ` (#${idx + 1} in queue)` : ""}`;
+  }
   if (job.status === "done") return `done (exit 0)`;
   if (job.status === "failed") return job.returncode != null ? `failed (exit ${job.returncode})` : "failed";
   return job.status || "";
@@ -235,7 +284,7 @@ function jobStatusText(job) {
 
 function jobLabel(job) {
   const t = job.title ? `${job.title}${job.artist ? " — " + job.artist : ""}` : job.spotify_id || job.id;
-  const mark = job.status === "running" ? "⏳" : job.status === "done" ? "✓" : "✗";
+  const mark = job.status === "queued" ? "…" : job.status === "running" ? "⏳" : job.status === "done" ? "✓" : "✗";
   return `${mark} ${t}`;
 }
 
@@ -256,22 +305,35 @@ function renderRunPanel() {
     out.textContent = "";
     return;
   }
-  dot.className = "run-dot " + (job.status === "running" ? "running" : job.status === "done" ? "done" : "failed");
+  dot.className = "run-dot " + (job.status === "running" ? "running" : job.status === "queued" ? "queued" : job.status === "done" ? "done" : "failed");
   status.textContent = jobStatusText(job);
   status.className = "run-status " + job.status;
   const when = job.started_at ? new Date(job.started_at * 1000).toLocaleTimeString() : "";
+  const line = runningJob();
+  const queued = queuedJobs();
   const lines = [
     job.title ? `${job.title}${job.artist ? " — " + job.artist : ""}` : "",
     `$ ${job.command}`,
     job.cwd ? `in ${job.cwd}` : "",
-    `started ${when}${job.pid ? " · pid " + job.pid : ""}${job.ended_at && job.started_at ? " · " + (Math.max(0, job.ended_at - job.started_at)).toFixed(1) + "s" : ""}`,
+    job.status === "queued"
+      ? "waiting — another command is running; it starts automatically when that one finishes"
+      : (job.started_at ? `started ${when}` : "") + (job.pid ? " · pid " + job.pid : "") + (job.ended_at && job.started_at ? " · " + (Math.max(0, job.ended_at - job.started_at)).toFixed(1) + "s" : ""),
     job.error ? `error: ${job.error}` : "",
+    running && queued.length ? `queue: ${queued.length} waiting · now running: ${running.title || running.id}` : "",
   ].filter(Boolean);
   meta.textContent = lines.join("\n");
   const wasAtBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 24;
-  const text = (job.output && job.output.length) ? job.output.join("\n") : "(no output yet)";
+  const emptyText = job.status === "queued" ? "(queued — no output yet)" : "(no output yet)";
+  const text = (job.output && job.output.length) ? job.output.join("\n") : emptyText;
   out.textContent = text;
-  if (wasAtBottom || job.status === "running") out.scrollTop = out.scrollHeight;
+  if (wasAtBottom || job.status === "running" || job.status === "queued") out.scrollTop = out.scrollHeight;
+  // after a finished job: offer to add the downloaded file to its Traktor playlist
+  if (job.status === "done" || job.status === "failed") {
+    refreshImportStrip(job);
+  } else {
+    const el = $("#run-import");
+    if (el) { el.hidden = true; el.innerHTML = ""; }
+  }
 }
 
 function openRunPanel(jobId) {
@@ -282,29 +344,37 @@ function openRunPanel(jobId) {
   startJobPoll();
 }
 
+/* poll the whole job list while anything is running or queued: the running
+   job's output, the queue (which moves on when a job finishes) and the
+   queued jobs' status all update live */
 async function pollActiveJob() {
-  const id = state.activeJob;
-  if (!id) return;
+  if (!anyJobRunning()) { stopJobPoll(); return; }
+  const before = new Map((state.jobs || []).map(j => [j.id, j]));
   try {
-    const res = await api("/api/job?id=" + encodeURIComponent(id));
-    if (res.ok && res.job) {
-      const idx = state.jobs.findIndex(j => j.id === res.job.id);
-      if (idx >= 0) state.jobs[idx] = res.job; else state.jobs.unshift(res.job);
-      if (!$("#run-panel").hidden && state.activeJob === res.job.id) renderRunPanel();
-      if (res.job.status !== "running") {
-        updateOutputButton();
-        await refreshJobs();
-      }
-    }
+    await refreshJobs();
   } catch (e) { /* keep polling */ }
-  const cur = (state.jobs || []).find(j => j.id === state.activeJob);
-  if (!cur || cur.status !== "running") stopJobPoll();
+  if (!$("#run-panel").hidden) renderRunPanel();
+  markDoneJobs(before);
+  refreshMissingStates();
+  if (!anyJobRunning()) stopJobPoll();
+}
+
+/* when a job transitions from queued/running to finished, toast + update buttons */
+function markDoneJobs(before) {
+  for (const j of state.jobs || []) {
+    const old = before.get(j.id);
+    if (!old || old.status === j.status) continue;
+    if ((old.status === "running" || old.status === "queued") &&
+        (j.status === "done" || j.status === "failed")) {
+      importPlanCache.delete(j.id);
+      if (j.status === "done") toast(`Finished: ${j.title || j.spotify_id || j.id}`);
+      else toast(`Failed: ${j.title || j.spotify_id || j.id} — ${j.error || ("exit " + j.returncode)}`, true);
+    }
+  }
 }
 
 function startJobPoll() {
-  stopJobPoll();
-  const cur = (state.jobs || []).find(j => j.id === state.activeJob);
-  if (!cur || cur.status !== "running") return;
+  if (jobPollTimer) return;
   jobPollTimer = setInterval(pollActiveJob, 700);
 }
 
@@ -315,7 +385,25 @@ function stopJobPoll() {
 function closeRunPanel() {
   $("#run-panel").hidden = true;
   document.body.classList.remove("has-run-panel");
-  stopJobPoll();
+  // keep polling while jobs are still active so the queue continues
+  if (!anyJobRunning()) stopJobPoll();
+}
+
+/* ---- run state on missing rows (queued/running/finished) ---- */
+function refreshMissingStates() {
+  const active = activeJobKeys();
+  $$(".miss-row[data-missing-id]").forEach(row => {
+    const key = `${row.dataset.missingLink || ""}|${row.dataset.missingId || ""}`;
+    const job = active.get(key);
+    row.classList.toggle("is-running", !!job && job.status === "running");
+    row.classList.toggle("is-queued", !!job && job.status === "queued");
+    const badge = row.querySelector(".miss-state");
+    if (badge) {
+      badge.textContent = job ? (job.status === "queued" ? "queued" : "running…") : "";
+      badge.hidden = !job;
+    }
+    row.dataset.jobState = job ? job.status : "";
+  });
 }
 
 /* ---- missing list UI state: one shared, configurable height + per-link
@@ -352,14 +440,94 @@ function previewMissing(l) {
   const collapsed = !!ui.collapsed;
   const height = missingHeight();
   const rows = l.missing_rows.map(m => missingRow(m, key)).join("");
+  const nChecked = checkedCount(key);
+  const selectAll = `<button class="btn ghost small cm-checkall" data-check-all="${esc(key)}" title="Check or uncheck every missing track in this playlist">${nChecked ? "Uncheck all" : "Check all"}</button>`;
   return `<div class="card-missing-preview${collapsed ? " collapsed" : ""}" data-preview="${esc(key)}">
       <div class="cm-head" data-preview-toggle="${esc(key)}" title="${collapsed ? "Show" : "Collapse"} missing tracks">
         <span class="cm-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
         <span class="cm-title">Missing from Traktor (${l.missing})</span>
+        ${selectAll}
         <span class="cm-hint">${collapsed ? `${l.missing} hidden — click to expand` : `drag the bottom edge to resize (all cards: ${height}px)`}</span>
+      </div>
+      <div class="cm-toolbar">
+        <span class="cm-checked" data-checked-count="${esc(key)}">${nChecked} checked</span>
+        <button class="btn primary small cm-run-checked" data-run-checked="${esc(key)}" title="Run the active template for every checked track — one at a time, in order" ${nChecked ? "" : "disabled"}>▶ Run checked (${nChecked})</button>
+        <button class="btn ghost small cm-clear-checked" data-clear-checked="${esc(key)}" title="Uncheck all tracks" ${nChecked ? "" : "disabled"}>Clear</button>
+        <span class="cm-queue-hint">Runs one at a time; the rest wait in a queue.</span>
       </div>
       <div class="miss-list cm-body" data-preview-body="${esc(key)}" style="height:${height}px">${rows}</div>
     </div>`;
+}
+
+/* re-render the selection parts of a playlist's card list (count label,
+   buttons, checkboxes) without rebuilding the rows */
+function syncCheckedUi(key) {
+  const set = checkedSet(key);
+  const link = state.overview && state.overview.links.find(l => linkKey(l) === key);
+  const total = link ? (link.missing_rows || []).filter(m => (m.spotify || {}).spotify_id).length : 0;
+  const n = set.size;
+  const q = cssEsc(key);
+  $$(`[data-checked-count="${q}"]`).forEach(el => {
+    el.textContent = n === total && total > 0 ? `All ${total} checked` : `${n} checked`;
+  });
+  $$(`[data-run-checked="${q}"]`).forEach(el => {
+    el.disabled = !n;
+    el.textContent = `▶ Run checked (${n})`;
+  });
+  $$(`[data-clear-checked="${q}"]`).forEach(el => { el.disabled = !n; });
+  $$(`[data-check-all="${q}"]`).forEach(el => {
+    el.textContent = n && n === total ? "Uncheck all" : "Check all";
+  });
+  $$(`[data-check-link="${q}"]`).forEach(el => {
+    el.checked = set.has(el.dataset.check);
+  });
+  // the detail view's list, if open for this playlist
+  if (state.detail && linkKey(state.detail) === key) {
+    $$("#detail-body [data-missing-check]").forEach(el => { el.checked = set.has(el.dataset.missingCheck); });
+    const btn = $("#detail-run-checked");
+    if (btn) {
+      btn.disabled = !n;
+      btn.textContent = `▶ Run checked (${n})`;
+    }
+    const cnt = $("#detail-checked-count");
+    if (cnt) cnt.textContent = `${n} checked`;
+  }
+}
+
+/* run every checked missing track of a playlist (queued, one at a time) */
+async function runChecked(linkKeyValue, btn) {
+  const ids = [...checkedSet(linkKeyValue)];
+  if (!ids.length) { toast("Check some missing tracks first", true); return; }
+  await runTrackCommand(linkKeyValue, ids, btn);
+}
+
+/* check/uncheck one track */
+function toggleChecked(key, spotifyId, on) {
+  const set = checkedSet(key);
+  if (on) set.add(spotifyId); else set.delete(spotifyId);
+  syncCheckedUi(key);
+}
+
+/* check all missing tracks of a playlist, or uncheck them all */
+function toggleCheckAll(key) {
+  const link = state.overview && state.overview.links.find(l => linkKey(l) === key);
+  const ids = (link ? link.missing_rows || [] : []).map(m => (m.spotify || {}).spotify_id).filter(Boolean);
+  const set = checkedSet(key);
+  const all = ids.length > 0 && ids.every(id => set.has(id));
+  if (all) set.clear(); else ids.forEach(id => set.add(id));
+  // the detail view's missing list is rebuilt below (it has its own select-all)
+  if (state.detail && linkKey(state.detail) === key && ids.length) {
+    ids.forEach(id => { const cb = document.getElementById("detail-cb-" + id); if (cb) cb.checked = set.has(id); });
+    const btn = $("#detail-run-checked");
+    if (btn) { btn.disabled = !set.size; btn.textContent = `▶ Run checked (${set.size})`; }
+    const cnt = $("#detail-checked-count");
+    if (cnt) cnt.textContent = `${set.size} checked`;
+    const sel = $("#detail-check-all");
+    if (sel) sel.textContent = set.size && set.size === ids.length ? "Uncheck all" : "Check all";
+    syncCheckedUi(key);
+    return;
+  }
+  syncCheckedUi(key);
 }
 
 /* ---- sort / own-order toolbar ---- */
@@ -524,6 +692,7 @@ function renderCards(ov) {
     });
   });
   cards.querySelectorAll(".card").forEach(card => wirePreview(card));
+  refreshMissingStates();
 }
 
 /* wire the missing preview of one card: collapse toggle + shared height */
@@ -540,6 +709,7 @@ function wirePreview(card) {
       if (link && preview) {
         preview.outerHTML = previewMissing(link);
         wirePreview(card);
+        refreshMissingStates();
       }
     });
   }
@@ -550,6 +720,32 @@ function wirePreview(card) {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       runTrackCommand(btn.dataset.runLink, btn.dataset.run, btn);
+    });
+  });
+  // checkboxes + select-all + run-checked on the card's missing list
+  card.querySelectorAll(".card-missing-preview [data-check]").forEach(cb => {
+    if (cb.dataset.checkWired) return;
+    cb.dataset.checkWired = "1";
+    cb.addEventListener("click", (ev) => ev.stopPropagation());
+    cb.addEventListener("change", () => toggleChecked(cb.dataset.checkLink, cb.dataset.check, cb.checked));
+  });
+  card.querySelectorAll("[data-check-all]").forEach(btn => {
+    if (btn.dataset.checkAllWired) return;
+    btn.dataset.checkAllWired = "1";
+    btn.addEventListener("click", (ev) => { ev.stopPropagation(); toggleCheckAll(btn.dataset.checkAll); });
+  });
+  card.querySelectorAll("[data-run-checked]").forEach(btn => {
+    if (btn.dataset.runCheckedWired) return;
+    btn.dataset.runCheckedWired = "1";
+    btn.addEventListener("click", (ev) => { ev.stopPropagation(); runChecked(btn.dataset.runChecked, btn); });
+  });
+  card.querySelectorAll("[data-clear-checked]").forEach(btn => {
+    if (btn.dataset.clearCheckedWired) return;
+    btn.dataset.clearCheckedWired = "1";
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      checkedSet(btn.dataset.clearChecked).clear();
+      syncCheckedUi(btn.dataset.clearChecked);
     });
   });
   const body = card.querySelector("[data-preview-body]");
@@ -680,22 +876,36 @@ function renderDetailTab(name) {
       body.innerHTML = `<div class="empty" style="padding:30px"><h3>Nothing missing 🎉</h3><p>Every Spotify track in this playlist is in the linked Traktor playlist.</p></div>`;
       return;
     }
+    const set = checkedSet(key);
     let html = "";
     if (!missing.length) {
       html += `<div class="empty" style="padding:22px"><h3>All remaining missing tracks are ignored</h3><p>Un-ignore a track below to count it as missing again.</p></div>`;
     } else {
+      const totalIds = missing.map(m => (m.spotify || {}).spotify_id).filter(Boolean);
+      const allChecked = totalIds.length > 0 && totalIds.every(id => set.has(id));
+      const nChecked = set.size;
+      html += `<div class="cm-toolbar detail-toolbar">
+          <button class="btn ghost small" id="detail-check-all" title="Check or uncheck every missing track">${allChecked ? "Uncheck all" : "Check all"}</button>
+          <span class="cm-checked" id="detail-checked-count">${nChecked} checked</span>
+          <button class="btn primary small" id="detail-run-checked" title="Run the active template for every checked track — one at a time, in order" ${nChecked ? "" : "disabled"}>▶ Run checked (${nChecked})</button>
+          <span class="cm-queue-hint">Runs one at a time; the rest wait in a queue.</span>
+        </div>`;
       html += `<div class="miss-list detail-miss-list">` +
         missing.map(m => {
           const sp = m.spotify || {};
           const runBtn = sp.spotify_id
             ? `<button class="btn ghost small run-btn" data-missing="run" data-run-id="${esc(sp.spotify_id)}" title="${esc(commandLabel())}">▶ Run</button>`
             : "";
-          return `<div class="miss-row static" data-missing-id="${esc(sp.spotify_id || "")}">
-            ${spThumb(sp, "miss-thumb")}
+          const cb = sp.spotify_id
+            ? `<input type="checkbox" class="miss-check" id="detail-cb-${esc(sp.spotify_id)}" data-missing-check="${esc(sp.spotify_id)}" title="Select for running" ${set.has(sp.spotify_id) ? "checked" : ""}>`
+            : "";
+          return `<div class="miss-row static" data-missing-id="${esc(sp.spotify_id || "")}" data-missing-link="${esc(key)}">
+            ${cb}${spThumb(sp, "miss-thumb")}
             <div class="miss-text">
               <div class="miss-title">${esc(sp.title)}</div>
               <div class="miss-artist">${esc(sp.artist || "")}${sp.album ? ` · ${esc(sp.album)}` : ""}</div>
             </div>
+            <span class="miss-state" hidden></span>
             <div class="miss-num">#${m.index}</div>
             ${runBtn}
             <button class="btn ghost small" data-missing="ignore" title="Ignore this track — it is no longer counted as missing">Ignore</button>
@@ -728,6 +938,14 @@ function renderDetailTab(name) {
         doIgnoreMissing(link, spId, btn.dataset.missing === "ignore");
       });
     });
+    body.querySelectorAll("[data-missing-check]").forEach(cb => {
+      cb.addEventListener("change", () => toggleChecked(key, cb.dataset.missingCheck, cb.checked));
+    });
+    const selAll = $("#detail-check-all");
+    if (selAll) selAll.addEventListener("click", () => toggleCheckAll(key));
+    const runChk = $("#detail-run-checked");
+    if (runChk) runChk.addEventListener("click", () => runChecked(key, runChk));
+    refreshMissingStates();
   } else if (name === "matched") {
     if (!link.matched_rows.length) {
       body.innerHTML = `<div class="empty" style="padding:30px"><h3>No matches</h3><p>Nothing from the Spotify playlist matched a Traktor track.</p></div>`;
@@ -821,6 +1039,7 @@ async function doMergeExtra(link, traktorKey, spotifyId) {
 /* refresh the overview after a mutation and keep the open detail view alive */
 function afterOverviewUpdate(ov) {
   state.overview = ov;
+  pruneChecked();
   renderSummary(state.overview);
   renderToolbar(state.overview);
   renderCards(state.overview);
@@ -1726,6 +1945,7 @@ function applyCommandState(res) {
     if (res.active !== undefined) state.sources.active_command = res.active;
   }
   renderCommandSettings();
+  renderRunTemplateSelect();                        // keep the run panel's "Run with" in sync
   if (state.overview) renderCards(state.overview);   // refresh ▶ tooltips
 }
 
@@ -1800,6 +2020,69 @@ async function activateRunTemplate(name) {
     toast(`Active template: ${name}`);
   } catch (e) {
     toast(e.message, true);
+  }
+}
+
+/* ---- add a finished job's downloaded file to its Traktor playlist ---- */
+let importPlanCache = new Map();      // jobId -> plan (refreshed when a job finishes)
+
+async function refreshImportStrip(job) {
+  const el = $("#run-import");
+  if (!el) return;
+  if (!job || job.status === "running" || job.status === "queued") {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  let plan = importPlanCache.get(job.id);
+  if (!plan) {
+    try {
+      plan = await api("/api/traktor/import", { method: "POST", body: JSON.stringify({ job_id: job.id }) });
+      importPlanCache.set(job.id, plan);
+    } catch (e) { el.hidden = true; return; }
+  }
+  if (!plan || plan.error) {
+    el.hidden = true;
+    return;
+  }
+  const n = (plan.added || []).length + (plan.present_in_collection || []).length;
+  const already = (plan.already_in_playlist || []).length;
+  el.hidden = !(n || already);
+  if (el.hidden) return;
+  if (plan.imported) {
+    el.innerHTML = `<span class="ri-ok">✓ Added to Traktor playlist <b>${esc(plan.traktor_playlist || "")}</b>` +
+      (plan.added_count ? ` · new collection entries: ${plan.added_count}` : "") + `</span>`;
+    return;
+  }
+  if (!n) {
+    el.innerHTML = `<span class="ri-hint">Already in Traktor playlist <b>${esc(plan.traktor_playlist || "")}</b>.</span>`;
+    return;
+  }
+  const names = [...(plan.added || []), ...(plan.present_in_collection || [])]
+    .map(f => (f.path || "").replace(/^.*[\\/]/, "")).join(", ");
+  el.innerHTML = `<span class="ri-text">Downloaded: <b>${esc(names)}</b></span>` +
+    `<button class="btn primary small" id="btn-traktor-import" title="Add the downloaded file(s) to this playlist in collection.nml (Traktor must be closed)">` +
+    `＋ Add to Traktor: ${esc(plan.traktor_playlist || "")} (${n})</button>` +
+    (plan.traktor_open ? `<span class="ri-warn">Traktor is open — close it first.</span>` : "") +
+    `<span class="ri-hint">Edits collection.nml (backup first); shows up as matched after Refresh.</span>`;
+  const btn = $("#btn-traktor-import");
+  if (btn) btn.addEventListener("click", () => doTraktorImport(job, btn, plan));
+}
+
+async function doTraktorImport(job, btn, plan) {
+  if (plan.traktor_open) { toast("Close Traktor first — it rewrites collection.nml on exit", true); return; }
+  const files = [...(plan.added || []), ...(plan.present_in_collection || [])].map(f => f.path);
+  btn.disabled = true;
+  try {
+    const res = await api("/api/traktor/import", { method: "POST", body: JSON.stringify({ job_id: job.id, apply: true, files }) });
+    if (!res.ok) { toast(res.error || "Could not import into Traktor", true); btn.disabled = false; return; }
+    importPlanCache.set(job.id, { ...res, imported: true });
+    toast(`Added to Traktor playlist “${res.traktor_playlist}”` + (res.backup ? ` (backup: ${res.backup.replace(/^.*[\\/]/, "")})` : ""));
+    if (res.overview) { afterOverviewUpdate(res.overview); }
+    renderRunPanel();
+  } catch (e) {
+    toast(e.message, true);
+    if (btn.isConnected) btn.disabled = false;
   }
 }
 
@@ -1895,9 +2178,11 @@ async function loadAll() {
     state.sources = st;
     render();
     refreshJobs().then(() => {
-      // a command may still be running from before the reload
-      const running = (state.jobs || []).find(j => j.status === "running");
-      if (running && !state.activeJob) { state.activeJob = running.id; startJobPoll(); }
+      // a command may still be running (or queued) from before the reload
+      const active = (state.jobs || []).find(j => j.status === "running" || j.status === "queued");
+      if (active && !state.activeJob) state.activeJob = active.id;
+      if (anyJobRunning()) startJobPoll();
+      refreshMissingStates();
     });
   } catch (e) {
     toast(e.message, true);
@@ -1906,7 +2191,20 @@ async function loadAll() {
 
 async function loadOverview() {
   state.overview = await api("/api/overview");
+  pruneChecked();
   render();
+}
+
+/* drop checked ids that are no longer missing (e.g. after a refresh or link change) */
+function pruneChecked() {
+  if (!state.checked || !state.overview) return;
+  for (const link of state.overview.links || []) {
+    const key = linkKey(link);
+    const set = state.checked[key];
+    if (!set) continue;
+    const valid = new Set((link.missing_rows || []).map(m => (m.spotify || {}).spotify_id).filter(Boolean));
+    for (const id of [...set]) if (!valid.has(id)) set.delete(id);
+  }
 }
 
 function applySortFromOverview() {

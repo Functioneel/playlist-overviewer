@@ -180,6 +180,49 @@ Each missing track has a **▶ Run** button (on the detail Missing tab and, on
 hover, on the card's missing list).  It runs the **active command template**
 from **Settings → Missing-track command templates**.
 
+### Checkboxes: run several tracks, one at a time
+
+Every missing track has a checkbox (on the cards' missing lists and in the
+detail Missing tab), plus **Check all** / **Uncheck all** in the card header
+and **Run checked (n)** above the list.  ▶ Run checked queues one command per
+checked track:
+
+* **only one command runs at a time** — the server starts the first job and
+  keeps the rest as `queued` (a job's `status` is `queued`, `running`,
+  `done` or `failed`);
+* as soon as the running command finishes, the next queued job starts
+  automatically (oldest first), even if it failed;
+* queued rows show a `queued` badge, the running one `running…`; the
+  Command output panel shows the queue length and the job selector lists
+  queued jobs with a `…` mark;
+* the selection is per playlist and is cleared for tracks that are no longer
+  missing.
+
+### Adding the downloaded file to the Traktor playlist
+
+When a finished job has left an audio file in the playlist's folder whose
+name matches the track (title, plus a word of the artist — files that were
+not there before the command ran win), the Command output panel shows an
+**＋ Add to Traktor: <folder> / <playlist> (n)** button.  Pressing it:
+
+1. refuses while Traktor is running (Traktor rewrites `collection.nml` on
+   exit and would lose the change);
+2. writes one backup beside `collection.nml` (`collection.nml.bak-<time>`);
+3. adds a `<COLLECTION>` `<ENTRY>` for the new file (with `VOLUME`/`DIR`/
+   `FILE` in Traktor's format and the artist/title guessed from the file
+   name) and appends the `<PRIMARYKEY>` to the linked playlist's
+   `<PLAYLIST>` (its `ENTRIES` count is bumped).  A file already in the
+   collection is only added to the playlist; one already in the playlist is
+   skipped, so importing twice never duplicates;
+4. re-reads the collection, so the playlist's track count and comparison
+   update right away.
+
+The edit is surgical text surgery on the XML (all other lines of the file
+stay byte-for-byte identical) and the result is validated as XML before it
+is written.  The plan can be inspected without writing with
+`POST /api/traktor/import {"job_id": …}`; add `"apply": true` to write
+(a `"files"` list overrides the detected files).
+
 ### Command templates
 
 A template is a named command, e.g. `SpotiFLAC` → `SpotiFLAC.exe {link}`.
@@ -269,6 +312,8 @@ These choices are stored on the link in `config.json`
 | *card* → ↑ / ↓ | Shown in **Own order** mode: move the playlist. |
 | *card* → missing header | Collapse / expand the missing-tracks list (drag its bottom edge to resize every list). |
 | *card* → ▶ (on a missing track) | Run the configured command for that track, in the playlist's file folder; output shows in the Command output panel. |
+| *card* → checkbox / **Check all** / **Run checked (n)** | Select missing tracks and run the active command for all of them, one at a time (the rest wait in the queue). |
+| Command output → **＋ Add to Traktor: …** | Add the file a finished command downloaded to the playlist's Traktor playlist in `collection.nml` (backup first; Traktor must be closed). |
 | **Output** (top bar) | Show the Command output panel again (live output of the ▶ Run commands). |
 | *toolbar* → List height | Height in px of every missing list on the cards. |
 
@@ -307,9 +352,12 @@ POST /api/commands/save            {name, command, old_name?}  save a template (
 POST /api/commands/activate        {name}  make a template the active one
 POST /api/commands/delete          {name}  delete a template (falls back to the first remaining)
 POST /api/run                      {playlist_id, spotify_id}  run the active template for a missing track
-                                    → {ok, job_id, pid, command, cwd, link, job}
-GET  /api/jobs                     recent command jobs (newest first, incl. output)
-GET  /api/job?id=…                 one job: {status: running|done|failed, returncode, output[], cwd, ...}
+                                    → {ok, job_id, pid, command, cwd, link, job}; only one command runs
+                                    at a time — further runs wait with status "queued"
+GET  /api/jobs                     recent command jobs (newest first, incl. output); same as /api/queue
+GET  /api/job?id=…                 one job: {status: queued|running|done|failed, returncode, output[], cwd, ...}
+POST /api/traktor/import           {job_id}                        plan: find the downloaded file(s) and what
+                                    {job_id, apply: true, files?}    adding them to the Traktor playlist would do
 POST /api/extras/ignore            {playlist_id, traktor_key, ignore: true|false}
 POST /api/extras/ignore_missing    {playlist_id, spotify_id, ignore: true|false}
 POST /api/extras/merge             {playlist_id, traktor_key, spotify_id|null}
