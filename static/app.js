@@ -13,7 +13,9 @@ let state = {
   spotifyError: "",
   spotifyLoading: false,
   sort: { key: "missing", dir: "desc" },
-  folderFilter: "",     // "" = all folders
+  spotifyFolders: null, // { ok, tree, pinned, error, summary } from /api/spotify/folders
+  tree: null,            // open folders in the Spotify playlist picker: id -> true
+  treeSelected: "",
 };
 
 /* sort options for the overview; own = saved order (config.order) */
@@ -25,7 +27,6 @@ const SORTS = {
   total:       { label: "Spotify tracks",  def: "desc", get: l => l.total },
   matched:     { label: "In Traktor",      def: "desc", get: l => l.matched },
   name:        { label: "Name (A–Z)",      def: "asc",  get: l => (l.name || "").toLowerCase() },
-  folder:      { label: "Folder",          def: "asc",  get: l => (l.folder || "").toLowerCase() },
   own:         { label: "Own order",       def: "asc",  get: null },
 };
 
@@ -157,32 +158,47 @@ function missingRow(m, openKey) {
     </div>`;
 }
 
-/* the small overview of the missing tracks: a list with thumbnails */
-function previewMissing(l, limit = 8) {
+/* ---- per-link persisted UI state (missing list collapsed / height) ---- */
+const DEFAULT_MISS_HEIGHT = 8 * 46 + 6;   // ~8 rows of 46px
+
+function missingUiKey(key) { return "po.missing." + key; }
+function missingUiGet(key) {
+  try {
+    const raw = localStorage.getItem(missingUiKey(key));
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) { return {}; }
+}
+function missingUiSet(key, patch) {
+  const cur = missingUiGet(key);
+  Object.assign(cur, patch);
+  try { localStorage.setItem(missingUiKey(key), JSON.stringify(cur)); } catch (e) { /* ignore */ }
+}
+
+/* the small overview of the missing tracks: a collapsible, resizable list
+   with thumbnails (state remembered per playlist in localStorage) */
+function previewMissing(l) {
   if (!l.missing_rows.length) return "";
-  const shown = l.missing_rows.slice(0, limit);
   const key = linkKey(l);
-  const rows = shown.map(m => missingRow(m, key)).join("");
-  const rest = l.missing_rows.length - shown.length;
-  const more = rest > 0
-    ? `<button class="miss-more" data-open="${esc(key)}">+${rest} more missing…</button>`
-    : "";
-  return `<div class="card-missing-preview">
-      <div class="cm-title">Missing from Traktor (${l.missing})</div>
-      <div class="miss-list">${rows}</div>
-      ${more}
+  const ui = missingUiGet(key);
+  const collapsed = !!ui.collapsed;
+  const height = Number(ui.height) > 40 ? Number(ui.height) : DEFAULT_MISS_HEIGHT;
+  const rows = l.missing_rows.map(m => missingRow(m, key)).join("");
+  return `<div class="card-missing-preview${collapsed ? " collapsed" : ""}" data-preview="${esc(key)}">
+      <div class="cm-head" data-preview-toggle="${esc(key)}" title="${collapsed ? "Show" : "Collapse"} missing tracks">
+        <span class="cm-caret" aria-hidden="true">${collapsed ? "▸" : "▾"}</span>
+        <span class="cm-title">Missing from Traktor (${l.missing})</span>
+        <span class="cm-hint">${collapsed ? `${l.missing} hidden — click to expand` : "drag the bottom edge to resize"}</span>
+      </div>
+      <div class="miss-list cm-body" data-preview-body="${esc(key)}" style="height:${height}px">${rows}</div>
     </div>`;
 }
 
-/* ---- sort / folder / own-order toolbar ---- */
+/* ---- sort / own-order toolbar ---- */
 
 function sortedLinks(ov) {
   const key = state.sort.key in SORTS ? state.sort.key : "missing";
   const dir = state.sort.dir === "asc" ? 1 : -1;
-  let links = ov.links.slice();
-  if (state.folderFilter) {
-    links = links.filter(l => (l.folder || "") === state.folderFilter);
-  }
+  const links = ov.links.slice();
   if (key === "own") {
     // ov.links is already in the saved own order
     return dir === -1 ? links.reverse() : links;
@@ -204,19 +220,9 @@ function renderToolbar(ov) {
   const dirBtn = $("#sort-dir");
   const own = state.sort.key === "own";
   dirBtn.textContent = state.sort.dir === "asc" ? "↑" : "↓";
-  dirBtn.disabled = own ? false : false;
+  dirBtn.disabled = false;
   dirBtn.title = "Sort direction (currently " + (state.sort.dir === "asc" ? "ascending" : "descending") + ")";
   $("#own-order-hint").hidden = !own;
-
-  const folderSel = $("#folder-filter");
-  const folders = ov.folders || [];
-  const counts = {};
-  (ov.links || []).forEach(l => { const f = l.folder || ""; counts[f] = (counts[f] || 0) + 1; });
-  let opts = `<option value="">All folders (${ov.links.length})</option>`;
-  opts += folders.map(f => `<option value="${esc(f)}" ${f === state.folderFilter ? "selected" : ""}>${esc(f)} (${counts[f] || 0})</option>`).join("");
-  if (state.folderFilter && !folders.includes(state.folderFilter)) state.folderFilter = "";
-  folderSel.innerHTML = opts;
-  folderSel.value = state.folderFilter;
 }
 
 async function saveSort() {
@@ -245,8 +251,7 @@ async function moveLinkInOrder(key, delta) {
   if (!ov) return;
   // the own order lives in ov.links (already in own order)
   const ids = ov.links.map(l => linkKey(l));
-  // look at the visible (folder-filtered) list when moving in own order
-  const visible = (state.folderFilter ? sortedLinks(ov) : sortedLinks(ov));
+  const visible = sortedLinks(ov);
   const visIdx = visible.findIndex(l => linkKey(l) === key);
   const target = visible[visIdx + delta];
   if (!target) return;
@@ -276,17 +281,12 @@ function renderCards(ov) {
   }
   const sorted = sortedLinks(ov);
   const own = state.sort.key === "own";
-  if (!sorted.length) {
-    cards.innerHTML = `<div class="empty"><h3>No playlists in this folder</h3><p>Nothing is linked in the selected folder.</p></div>`;
-    return;
-  }
   cards.innerHTML = sorted.map((l, i) => {
     const key = linkKey(l);
     const topClass = i === 0 && l.missing > 0 && state.sort.key === "missing" ? " top" : "";
     const spWarn = l.spotify.exists ? "" : `<span class="chip warn">Spotify data not loaded</span>`;
     const trWarn = l.traktor.exists ? "" : `<span class="chip warn">Traktor playlist not found</span>`;
     const spErr = l.spotify.error ? `<div class="hint" style="color:var(--amber);margin-top:4px">${esc(l.spotify.error)}</div>` : "";
-    const folderChip = l.folder ? `<span class="chip folder" title="Folder">📁 ${esc(l.folder)}</span>` : "";
     const moveBtns = own ? `
       <span class="move-btns">
         <button class="btn ghost small" data-act="up" title="Move up in your order" ${i === 0 ? "disabled" : ""}>↑</button>
@@ -297,7 +297,7 @@ function renderCards(ov) {
         <div class="card-title">
           <div class="rank">${i + 1}</div>
           <div class="card-links">
-            <h3>${esc(l.name)} ${folderChip}</h3>
+            <h3>${esc(l.name)}</h3>
             <div class="ln"><span class="chip sp">Spotify</span> <b>${esc(l.spotify.name || key)}</b> ${l.spotify.exists ? `${l.total} tracks` : ""} ${spWarn}</div>
             <div class="ln"><span class="chip tr">Traktor</span> <b>${esc(l.traktor.playlist || "—")}</b> ${l.traktor.exists ? `${l.traktor.tracks} tracks` : ""} ${trWarn}</div>
             ${spErr}
@@ -315,7 +315,8 @@ function renderCards(ov) {
           <div class="metric"><div class="mk">In Traktor</div><div class="mv ok">${l.matched}</div></div>
           <div class="metric"><div class="mk">Missing</div><div class="mv miss">${l.missing}</div></div>
           <div class="metric"><div class="mk">Extra in Traktor</div><div class="mv">${l.extra_count}</div></div>
-          ${l.ignored_count ? `<div class="metric"><div class="mk">Ignored</div><div class="mv" style="color:var(--faint)">${l.ignored_count}</div></div>` : ""}
+          ${l.ignored_count ? `<div class="metric"><div class="mk">Ignored extras</div><div class="mv" style="color:var(--faint)">${l.ignored_count}</div></div>` : ""}
+          ${l.ignored_missing_count ? `<div class="metric"><div class="mk">Ignored missing</div><div class="mv" style="color:var(--faint)">${l.ignored_missing_count}</div></div>` : ""}
         </div>
         <div class="card-actions">
           <button class="btn ghost small" data-act="spot-refresh" title="Fetch this Spotify playlist again from the API">Refresh Spotify</button>
@@ -351,6 +352,44 @@ function renderCards(ov) {
       if (link) openDetail(link);
     });
   });
+  cards.querySelectorAll(".card").forEach(card => wirePreview(card));
+}
+
+/* wire the missing preview of one card: collapse toggle + remember height */
+function wirePreview(card) {
+  const key = card.dataset.key;
+  const head = card.querySelector("[data-preview-toggle]");
+  if (head && !head.dataset.wired) {
+    head.dataset.wired = "1";
+    head.addEventListener("click", () => {
+      const ui = missingUiGet(key);
+      missingUiSet(key, { collapsed: !ui.collapsed });
+      const link = state.overview && state.overview.links.find(l => linkKey(l) === key);
+      const preview = card.querySelector(".card-missing-preview");
+      if (link && preview) {
+        preview.outerHTML = previewMissing(link);
+        wirePreview(card);
+      }
+    });
+  }
+  const body = card.querySelector("[data-preview-body]");
+  if (!body || body.dataset.wired) return;
+  body.dataset.wired = "1";
+  let timer = null;
+  const save = () => {
+    const h = Math.round(body.getBoundingClientRect().height);
+    if (h > 40) missingUiSet(key, { height: h, collapsed: false });
+  };
+  // a ResizeObserver fires when the user drags the native resize handle
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(() => {
+      clearTimeout(timer);
+      timer = setTimeout(save, 150);
+    });
+    ro.observe(body);
+  } else {
+    body.addEventListener("mouseup", save);
+  }
 }
 
 async function refreshOneSpotify(id, btn) {
@@ -426,22 +465,55 @@ function renderDetailTab(name) {
   const body = $("#detail-body");
   const key = linkKey(link);
   if (name === "missing") {
-    if (!link.missing_rows.length) {
+    const missing = link.missing_rows || [];
+    const ignoredMissing = link.ignored_missing_rows || [];
+    if (!missing.length && !ignoredMissing.length) {
       body.innerHTML = `<div class="empty" style="padding:30px"><h3>Nothing missing 🎉</h3><p>Every Spotify track in this playlist is in the linked Traktor playlist.</p></div>`;
       return;
     }
-    body.innerHTML = `<div class="miss-list detail-miss-list">` +
-      link.missing_rows.map(m => {
-        const sp = m.spotify || {};
-        return `<div class="miss-row static">
-          ${spThumb(sp, "miss-thumb")}
-          <div class="miss-text">
-            <div class="miss-title">${esc(sp.title)}</div>
-            <div class="miss-artist">${esc(sp.artist || "")}${sp.album ? ` · ${esc(sp.album)}` : ""}</div>
-          </div>
-          <div class="miss-num">#${m.index}</div>
-        </div>`;
-      }).join("") + `</div>`;
+    let html = "";
+    if (!missing.length) {
+      html += `<div class="empty" style="padding:22px"><h3>All remaining missing tracks are ignored</h3><p>Un-ignore a track below to count it as missing again.</p></div>`;
+    } else {
+      html += `<div class="miss-list detail-miss-list">` +
+        missing.map(m => {
+          const sp = m.spotify || {};
+          return `<div class="miss-row static" data-missing-id="${esc(sp.spotify_id || "")}">
+            ${spThumb(sp, "miss-thumb")}
+            <div class="miss-text">
+              <div class="miss-title">${esc(sp.title)}</div>
+              <div class="miss-artist">${esc(sp.artist || "")}${sp.album ? ` · ${esc(sp.album)}` : ""}</div>
+            </div>
+            <div class="miss-num">#${m.index}</div>
+            <button class="btn ghost small" data-missing="ignore" title="Ignore this track — it is no longer counted as missing">Ignore</button>
+          </div>`;
+        }).join("") + `</div>`;
+    }
+    if (ignoredMissing.length) {
+      html += `<div class="ignored-head">Ignored missing (${ignoredMissing.length}) — not counted</div>` +
+        `<div class="miss-list detail-miss-list ignored-tbl">` +
+        ignoredMissing.map(m => {
+          const sp = m.spotify || {};
+          return `<div class="miss-row static" data-missing-id="${esc(sp.spotify_id || "")}">
+            ${spThumb(sp, "miss-thumb")}
+            <div class="miss-text">
+              <div class="miss-title" style="color:var(--faint)">${esc(sp.title)}</div>
+              <div class="miss-artist">${esc(sp.artist || "")}${sp.album ? ` · ${esc(sp.album)}` : ""}</div>
+            </div>
+            <div class="miss-num">#${m.index}</div>
+            <button class="btn ghost small" data-missing="unignore" title="Count this track as missing again">Un-ignore</button>
+          </div>`;
+        }).join("") + `</div>`;
+    }
+    body.innerHTML = html;
+    body.querySelectorAll("[data-missing]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const row = btn.closest(".miss-row");
+        const spId = row && row.dataset.missingId;
+        if (!spId) return;
+        doIgnoreMissing(link, spId, btn.dataset.missing === "ignore");
+      });
+    });
   } else if (name === "matched") {
     if (!link.matched_rows.length) {
       body.innerHTML = `<div class="empty" style="padding:30px"><h3>No matches</h3><p>Nothing from the Spotify playlist matched a Traktor track.</p></div>`;
@@ -512,6 +584,16 @@ async function doIgnoreExtra(link, traktorKey, ignore) {
   } catch (e) { toast(e.message, true); }
 }
 
+async function doIgnoreMissing(link, spotifyTrackId, ignore) {
+  try {
+    const res = await api("/api/extras/ignore_missing", { method: "POST", body: JSON.stringify({
+      playlist_id: linkKey(link), spotify_id: spotifyTrackId, ignore,
+    }) });
+    afterOverviewUpdate(res.overview);
+    toast(ignore ? "Missing track ignored" : "Track counted as missing again");
+  } catch (e) { toast(e.message, true); }
+}
+
 async function doMergeExtra(link, traktorKey, spotifyId) {
   try {
     const res = await api("/api/extras/merge", { method: "POST", body: JSON.stringify({
@@ -554,7 +636,7 @@ function refreshDetailHeader() {
   $("#detail-stats").innerHTML = `
     <div class="stat"><div class="k">Coverage</div><div class="v" style="color:${pctColor(link) === "green" ? "var(--green)" : pctColor(link) === "amber" ? "var(--amber)" : "var(--red)"}">${pct(link.coverage)}</div></div>
     <div class="stat"><div class="k">In Traktor</div><div class="v" style="color:var(--green)">${link.matched}</div></div>
-    <div class="stat"><div class="k">Missing</div><div class="v" style="color:var(--red)">${link.missing}</div></div>
+    <div class="stat"><div class="k">Missing</div><div class="v" style="color:var(--red)">${link.missing}${link.ignored_missing_count ? ` <small style="font-size:11px;color:var(--faint)">+${link.ignored_missing_count} ignored</small>` : ""}</div></div>
     <div class="stat"><div class="k">Extra in Traktor</div><div class="v">${link.extra_count}${link.ignored_count ? ` <small style="font-size:11px;color:var(--faint)">+${link.ignored_count} ignored</small>` : ""}</div></div>`;
 }
 
@@ -776,79 +858,6 @@ function renderMergeList() {
 }
 
 /* ------------------------------------------------------------------ */
-/* folders                                                             */
-/* ------------------------------------------------------------------ */
-
-function renderFolderList() {
-  const ov = state.overview;
-  const folders = (ov && ov.folders) || [];
-  const counts = {};
-  ((ov && ov.links) || []).forEach(l => { const f = l.folder || ""; counts[f] = (counts[f] || 0) + 1; });
-  const box = $("#folder-list");
-  if (!folders.length) {
-    box.innerHTML = `<div class="hint" style="padding:4px 0 8px">No folders yet. Add one below, then assign it to a link in “Edit link”.</div>`;
-    return;
-  }
-  box.innerHTML = folders.map(f => `
-    <div class="folder-row" data-folder="${esc(f)}">
-      <span class="folder-name">📁 ${esc(f)}</span>
-      <span class="folder-count">${counts[f] || 0} linked</span>
-      <input type="text" class="folder-rename" value="${esc(f)}" placeholder="rename…">
-      <button class="btn ghost small" data-folder-act="rename">Rename</button>
-      <button class="btn ghost small danger" data-folder-act="delete">Delete</button>
-    </div>`).join("");
-  box.querySelectorAll("[data-folder-act]").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const row = btn.closest(".folder-row");
-      const f = row.dataset.folder;
-      const act = btn.dataset.folderAct;
-      try {
-        let res;
-        if (act === "rename") {
-          const newName = row.querySelector(".folder-rename").value.trim();
-          if (!newName || newName === f) return;
-          res = await api("/api/folders/rename", { method: "POST", body: JSON.stringify({ old: f, new: newName }) });
-        } else {
-          if (!confirm(`Delete folder “${f}”? Playlists in it stay linked and move to the root list.`)) return;
-          res = await api("/api/folders/rename", { method: "POST", body: JSON.stringify({ old: f, new: "" }) });
-        }
-        if (state.folderFilter === f && act === "delete") state.folderFilter = "";
-        afterOverviewUpdate(res.overview);
-        renderFolderList();
-        toast(act === "rename" ? "Folder renamed" : "Folder deleted");
-      } catch (e) { toast(e.message, true); }
-    });
-  });
-}
-
-async function addFolderFromManager() {
-  const input = $("#folder-new");
-  const name = input.value.trim();
-  if (!name) return;
-  try {
-    const res = await api("/api/folders", { method: "POST", body: JSON.stringify({
-      folders: [...((state.overview && state.overview.folders) || []), name],
-    }) });
-    input.value = "";
-    afterOverviewUpdate(res.overview);
-    renderFolderList();
-    toast("Folder “" + name + "” added");
-  } catch (e) { toast(e.message, true); }
-}
-
-function openFolderManager() {
-  renderFolderList();
-  $("#folder-new").value = "";
-  $("#folder-overlay").hidden = false;
-  document.body.style.overflow = "hidden";
-}
-
-function closeFolderManager() {
-  $("#folder-overlay").hidden = true;
-  document.body.style.overflow = "";
-}
-
-/* ------------------------------------------------------------------ */
 /* spotify connection */
 /* ------------------------------------------------------------------ */
 
@@ -913,6 +922,8 @@ async function connectSpotify() {
           clearInterval(authPoll); authPoll = null;
           await loadAll();
           state.spotifyPlaylists = null;
+          state.spotifyFolders = null;
+          state.tree = {};
           toast("Spotify connected");
         } else if (Date.now() - seen > 180000) {
           clearInterval(authPoll); authPoll = null;
@@ -935,6 +946,8 @@ async function disconnectSpotify() {
     await api("/api/spotify/auth/disconnect", { method: "POST", body: "{}" });
     state.sources = await api("/api/state");
     state.spotifyPlaylists = null;
+    state.spotifyFolders = null;
+    state.tree = {};
     renderSpotifyState();
     toast("Disconnected from Spotify");
   } catch (e) {
@@ -969,80 +982,255 @@ let linkState = {
   trackCount: null,
 };
 
-function renderLinkFolderOptions(selected) {
-  const ov = state.overview || {};
-  const folders = ov.folders || [];
-  const sel = $("#link-folder");
-  sel.innerHTML = `<option value="">(no folder)</option>` +
-    folders.map(f => `<option value="${esc(f)}" ${f === selected ? "selected" : ""}>${esc(f)}</option>`).join("");
-  sel.value = selected || "";
-  $("#link-folder-new").value = "";
+/* --- Spotify playlist picker: the user's real Spotify folders --- */
+
+async function loadSpotifyFolders(force) {
+  if (!force && state.spotifyFolders) return state.spotifyFolders;
+  try {
+    const res = await api("/api/spotify/folders" + (force ? "?refresh=1" : ""));
+    state.spotifyFolders = res;
+  } catch (e) {
+    state.spotifyFolders = { ok: false, error: e.message, tree: [], pinned: [], summary: "" };
+  }
+  state.tree = state.tree || {};
+  return state.spotifyFolders;
+}
+
+function playlistMeta(id) {
+  return (state.spotifyPlaylists || []).find(p => p.id === id) || null;
+}
+
+/* count playlists in a folder node (deep) */
+function folderCount(node) {
+  let n = 0;
+  for (const ch of node.children || []) n += ch.type === "folder" ? folderCount(ch) : 1;
+  return n;
+}
+
+/* which folder ids are open: default expand the pinned ones and the folder that
+   contains the selected playlist, everything else collapsed */
+function ensureTreeOpen(tree) {
+  state.tree = state.tree || {};
+  if (Object.keys(state.tree).length) return;
+  const open = (nodes, force) => {
+    for (const n of nodes) {
+      if (n.type === "folder") {
+        if (force) state.tree[n.id] = true;
+        open(n.children || [], force);
+      }
+    }
+  };
+  // expand pinned folders and the parents of pinned playlists
+  const pinned = state.spotifyFolders && state.spotifyFolders.pinned || [];
+  for (const uri of pinned) {
+    if (uri.startsWith("spotify:folder:")) {
+      const fid = uri.slice("spotify:folder:".length);
+      state.tree[fid] = true;
+      openChildrenOf(tree, fid);
+    }
+  }
+  if (state.treeSelected) openParentsOf(tree, state.treeSelected);
+}
+
+function openChildrenOf(nodes, fid) {
+  for (const n of nodes) {
+    if (n.type === "folder") {
+      if (n.id === fid) { state.tree[fid] = true; for (const c of n.children || []) if (c.type === "folder") state.tree[c.id] = true; }
+      else openChildrenOf(n.children || [], fid);
+    }
+  }
+}
+
+function openParentsOf(nodes, playlistId) {
+  for (const n of nodes) {
+    if (n.type === "folder") {
+      const has = (n.children || []).some(c => c.id === playlistId);
+      if (has) state.tree[n.id] = true;
+      openParentsOf(n.children || [], playlistId);
+    }
+  }
+}
+
+function treeHasPlaylist(node, q) {
+  if (node.type !== "folder") return !q || (playlistMeta(node.id)?.name || node.id).toLowerCase().includes(q);
+  return (node.children || []).some(c => c.type === "folder" ? treeHasPlaylist(c, q) : treeHasPlaylist(c, q));
+}
+
+function treePlaylistRow(id, pinned) {
+  const meta = playlistMeta(id);
+  const name = meta ? meta.name : id;
+  const total = meta ? meta.total : null;
+  const owner = meta ? meta.owner : "";
+  const sel = id === linkState.spotifyId;
+  return `<div class="sp-item${sel ? " sel" : ""}" role="option" data-sp-id="${esc(id)}" data-name="${esc(name)}" data-total="${total == null ? "" : total}">
+      <span class="sp-ic">${pinned ? "📌" : "♪"}</span>
+      <span class="sp-name" title="${esc(name)}">${esc(name)}</span>
+      <span class="sp-meta">${owner ? esc(owner) + " · " : ""}${total == null ? "" : total + " tracks"}</span>
+    </div>`;
+}
+
+/* render the Spotify playlist picker as a folder tree (or the filtered list) */
+function renderSpotifyTree() {
+  const box = $("#link-spotify-tree");
+  if (!box) return;
+  const folders = state.spotifyFolders;
+  const q = ($("#link-spotify-filter").value || "").trim().toLowerCase();
+  if (!folders) {
+    box.innerHTML = `<div class="sp-empty">Loading your Spotify playlists…</div>`;
+    return;
+  }
+  const pls = state.spotifyPlaylists || [];
+  if (!pls.length && !(folders.tree || []).length) {
+    box.innerHTML = `<div class="sp-empty">${folders.error ? esc(folders.error) : "No Spotify playlists loaded."}</div>`;
+    return;
+  }
+  if (q) {
+    // filtered: flat list of matching playlists (name / owner), folders too
+    const matches = pls.filter(p => `${p.name} ${p.owner}`.toLowerCase().includes(q));
+    box.innerHTML = matches.length
+      ? matches.map(p => treePlaylistRow(p.id, false)).join("")
+      : `<div class="sp-empty">No playlists match “${esc(q)}”.</div>`;
+    wireTreeClicks();
+    return;
+  }
+
+  ensureTreeOpen(folders.tree || []);
+  const tree = folders.tree || [];
+  const pinnedUris = folders.pinned || [];
+  const pinnedFolders = new Set(pinnedUris.filter(u => u.startsWith("spotify:folder:")).map(u => u.slice(15)));
+  const pinnedPlaylists = new Set(pinnedUris.filter(u => u.startsWith("spotify:playlist:")).map(u => u.slice(18)));
+  const byId = {};
+  const indexTree = nodes => { for (const n of nodes) { if (n.type === "folder") { byId[n.id] = n; indexTree(n.children || []); } } };
+  indexTree(tree);
+  const inFolder = new Set();
+  const mark = nodes => { for (const n of nodes) { if (n.type === "playlist") inFolder.add(n.id); else mark(n.children || []); } };
+  mark(tree);
+
+  let html = "";
+
+  // Pinned section: pinned folders + pinned playlists, in the rootlist order
+  const pinnedTop = [];
+  for (const uri of pinnedUris) {
+    if (uri.startsWith("spotify:folder:")) {
+      const f = byId[uri.slice(15)];
+      if (f) pinnedTop.push({ type: "folder", node: f, pinned: true });
+    } else if (uri.startsWith("spotify:playlist:")) {
+      pinnedTop.push({ type: "playlist", id: uri.slice(18), pinned: true });
+    }
+  }
+  if (pinnedTop.length) {
+    html += `<div class="sp-section">📌 Pinned</div>`;
+    for (const item of pinnedTop) {
+      if (item.type === "playlist") {
+        html += treePlaylistRow(item.id, true);
+      } else {
+        html += folderHtml(item.node, 0, false, new Set());
+      }
+    }
+  }
+  html += `<div class="sp-section">Your library</div>`;
+  for (const node of tree) {
+    if (node.type === "folder") {
+      // skip folders already shown in Pinned
+      if (pinnedTop.some(p => p.type === "folder" && p.node.id === node.id)) continue;
+      html += folderHtml(node, 0, false, new Set());
+    } else {
+      html += treePlaylistRow(node.id, pinnedPlaylists.has(node.id));
+    }
+  }
+  // any "my playlists" that are not in the folder tree at all (e.g. API-only)
+  const orphans = pls.filter(p => !inFolder.has(p.id));
+  if (orphans.length) {
+    html += `<div class="sp-section">Other playlists (${orphans.length})</div>`;
+    html += orphans.map(p => treePlaylistRow(p.id, pinnedPlaylists.has(p.id))).join("");
+  }
+  box.innerHTML = html;
+  wireTreeClicks();
+}
+
+function folderHtml(node, depth, inPinned, pinnedFolders) {
+  const open = !!state.tree[node.id];
+  const count = folderCount(node);
+  // inside the pinned copy, don't repeat the pinned child-folder expansion default
+  let h = `<div class="sp-folder" data-folder-id="${esc(node.id)}" style="--depth:${depth}">
+      <div class="sp-folder-head" data-toggle="${esc(node.id)}">
+        <span class="sp-caret">${open ? "▾" : "▸"}</span>
+        <span class="sp-folder-name">${esc(node.name)}</span>
+        <span class="sp-meta">${count} playlist${count === 1 ? "" : "s"}</span>
+      </div>`;
+  if (open) {
+    h += `<div class="sp-folder-children">`;
+    for (const ch of node.children || []) {
+      if (ch.type === "folder") h += folderHtml(ch, depth + 1, inPinned, pinnedFolders);
+      else h += treePlaylistRow(ch.id, false);
+    }
+    h += `</div>`;
+  }
+  return h + `</div>`;
+}
+
+function wireTreeClicks() {
+  const box = $("#link-spotify-tree");
+  box.querySelectorAll("[data-toggle]").forEach(el => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const fid = el.dataset.toggle;
+      state.tree[fid] = !state.tree[fid];
+      renderSpotifyTree();
+    });
+  });
+  box.querySelectorAll(".sp-item").forEach(el => {
+    el.addEventListener("click", () => {
+      selectSpotifyPlaylist(el.dataset.spId, el.dataset.name, el.dataset.total);
+    });
+  });
+}
+
+function selectSpotifyPlaylist(id, name, total) {
+  linkState.spotifyId = id;
+  linkState.spotifyName = name || id;
+  linkState.trackCount = total === "" || total == null ? null : Number(total);
+  state.treeSelected = id;
+  if (!$("#link-name").value.trim()) $("#link-name").value = linkState.spotifyName;
+  renderSpotifyTree();
+  setSpotifyStatus();
+  updateLinkHint();
 }
 
 function openLinkModal(link) {
   linkState = { editingIndex: null, spotifyId: "", spotifyName: "", trackCount: null };
+  state.tree = {};
+  state.treeSelected = "";
   const ov = state.overview;
   if (link) {
     const idx = ov.links.findIndex(l => linkKey(l) === linkKey(link));
     linkState.editingIndex = idx >= 0 ? idx : null;
     linkState.spotifyId = link.spotify.id || "";
     linkState.spotifyName = link.spotify.name || link.name || "";
+    state.treeSelected = linkState.spotifyId;
     $("#link-name").value = link.name || "";
     $("#link-spotify-url").value = link.spotify.id ? `https://open.spotify.com/playlist/${link.spotify.id}` : "";
-    renderLinkFolderOptions(link.folder || "");
-    renderTraktorOptions(link.traktor.playlist);
   } else {
     $("#link-name").value = "";
     $("#link-spotify-url").value = "";
-    renderLinkFolderOptions(state.folderFilter || "");
-    renderTraktorOptions();
   }
   $("#link-spotify-filter").value = "";
   $("#link-traktor-filter").value = "";
-
-  // fill the Spotify list from the API (cached per session)
-  const list = $("#link-spotify");
-  if (state.spotifyPlaylists) {
-    renderSpotifyOptions();
-  } else {
-    list.innerHTML = `<option disabled>Loading your Spotify playlists…</option>`;
-    loadSpotifyPlaylists().then(() => renderSpotifyOptionsModal());
-  }
-  renderTraktorOptions();
+  renderTraktorOptions(link ? link.traktor.playlist : undefined);
+  const box = $("#link-spotify-tree");
+  box.innerHTML = `<div class="sp-empty">Loading your Spotify playlists…</div>`;
+  // playlists + folder tree (both from the API / local Spotify desktop data)
+  Promise.all([
+    state.spotifyPlaylists ? Promise.resolve(state.spotifyPlaylists) : loadSpotifyPlaylists(),
+    loadSpotifyFolders(false),
+  ]).then(() => {
+    renderSpotifyTree();
+    setSpotifyStatus();
+    updateLinkHint();
+  });
   $("#link-overlay").hidden = false;
   document.body.style.overflow = "hidden";
   setSpotifyStatus();
-  updateLinkHint();
-}
-
-function spotifyListHtml(filter, selectedId) {
-  const pls = state.spotifyPlaylists || [];
-  const q = (filter || "").trim().toLowerCase();
-  const filtered = pls.filter(p => !q || (p.name || "").toLowerCase().includes(q) || (p.owner || "").toLowerCase().includes(q));
-  if (!pls.length) return `<option disabled>No Spotify playlists loaded</option>`;
-  if (!filtered.length) return `<option disabled>No match for “${esc(q)}”</option>`;
-  return filtered.map(p =>
-    `<option value="${esc(p.id)}" data-name="${esc(p.name)}" data-total="${p.total || 0}" ${p.id === selectedId ? "selected" : ""}>${esc(p.name)}${p.owner ? " — " + esc(p.owner) : ""} (${p.total || 0})</option>`
-  ).join("");
-}
-
-function renderSpotifyOptions() {
-  const sel = $("#link-spotify");
-  sel.innerHTML = spotifyListHtml($("#link-spotify-filter").value, linkState.spotifyId);
-  if (linkState.spotifyId && state.spotifyPlaylists && state.spotifyPlaylists.some(p => p.id === linkState.spotifyId)) {
-    sel.value = linkState.spotifyId;
-  }
-  if (sel.value) {
-    const opt = sel.options[sel.selectedIndex];
-    linkState.spotifyId = sel.value;
-    linkState.spotifyName = opt.dataset.name || opt.textContent;
-    linkState.trackCount = Number(opt.dataset.total || 0);
-  }
-  setSpotifyStatus();
-}
-
-function renderSpotifyOptionsModal() {
-  renderSpotifyOptions();
   updateLinkHint();
 }
 
@@ -1064,15 +1252,11 @@ async function loadPlaylistFromInput() {
       status.textContent = res.error || "Could not load playlist";
       return;
     }
-    linkState.spotifyId = res.id;
-    linkState.spotifyName = res.name || res.id;
-    linkState.trackCount = (res.tracks || []).length;
     // if it is not in the list (e.g. a public playlist not in "my playlists"), add it
     if (state.spotifyPlaylists && !state.spotifyPlaylists.some(p => p.id === res.id)) {
-      state.spotifyPlaylists.push({ id: res.id, name: res.name || res.id, owner: res.owner || "", total: linkState.trackCount, image: res.image || "" });
+      state.spotifyPlaylists.push({ id: res.id, name: res.name || res.id, owner: res.owner || "", total: (res.tracks || []).length, image: res.image || "" });
     }
-    renderSpotifyOptions();
-    if (state.spotifyPlaylists) $("#link-spotify").value = res.id;
+    selectSpotifyPlaylist(res.id, res.name || res.id, (res.tracks || []).length);
     if (!$("#link-name").value.trim()) $("#link-name").value = res.name || "";
     status.className = "spotify-status ok";
     status.textContent = `Loaded “${res.name}” — ${linkState.trackCount} tracks${res.source === "cache" ? " (cached)" : ""}`;
@@ -1097,7 +1281,8 @@ function setSpotifyStatus() {
     status.textContent = `Selected: ${linkState.spotifyName}` + (linkState.trackCount ? ` — ${linkState.trackCount} tracks` : "");
   } else if (state.spotifyPlaylists && state.spotifyPlaylists.length) {
     status.className = "spotify-status";
-    status.textContent = `${state.spotifyPlaylists.length} playlists loaded — pick one or paste a link`;
+    const f = state.spotifyFolders;
+    status.textContent = `${state.spotifyPlaylists.length} playlists` + (f && f.summary ? ` · ${f.summary}` : "") + " — pick one or paste a link";
   } else {
     status.className = "spotify-status warn";
     status.textContent = st && !st.connected ? "Connect Spotify below or paste a playlist link." : "No playlists found.";
@@ -1131,13 +1316,10 @@ async function saveLink() {
   if (!spId) { toast("Pick a Spotify playlist (or paste its link)", true); return; }
   if (!tr) { toast("Pick a Traktor playlist", true); return; }
   let name = $("#link-name").value.trim() || linkState.spotifyName || spId;
-  const newFolder = $("#link-folder-new").value.trim();
-  const folder = newFolder || $("#link-folder").value || "";
   const link = {
     name,
     spotify: { id: spId, name: linkState.spotifyName || "" },
     traktor: tr,
-    folder,
     replace_index: linkState.editingIndex != null ? linkState.editingIndex : undefined,
   };
   try {
@@ -1145,7 +1327,7 @@ async function saveLink() {
     state.overview = res.overview;
     closeLinkModal();
     render();
-    toast("Linked “" + name + "”" + (folder ? " in " + folder : ""));
+    toast("Linked “" + name + "”");
   } catch (e) {
     toast(e.message, true);
   }
@@ -1336,14 +1518,9 @@ function wire() {
   $("#btn-spotify-refresh").addEventListener("click", refreshAllSpotify);
   $("#btn-add").addEventListener("click", () => openLinkModal());
 
-  // sort + folder toolbar
+  // sort toolbar
   $("#sort-key").addEventListener("change", onSortKeyChange);
   $("#sort-dir").addEventListener("click", toggleSortDir);
-  $("#folder-filter").addEventListener("change", () => {
-    state.folderFilter = $("#folder-filter").value;
-    if (state.overview) renderCards(state.overview);
-  });
-  $("#btn-manage-folders").addEventListener("click", openFolderManager);
 
   // search / add-to-spotify modal
   $("#search-close").addEventListener("click", closeSearchModal);
@@ -1359,13 +1536,6 @@ function wire() {
   $("#merge-overlay").addEventListener("click", e => { if (e.target === $("#merge-overlay")) closeMergeModal(); });
   $("#merge-filter").addEventListener("input", renderMergeList);
 
-  // folder manager modal
-  $("#folder-close").addEventListener("click", closeFolderManager);
-  $("#folder-cancel").addEventListener("click", closeFolderManager);
-  $("#folder-overlay").addEventListener("click", e => { if (e.target === $("#folder-overlay")) closeFolderManager(); });
-  $("#btn-folder-add").addEventListener("click", addFolderFromManager);
-  $("#folder-new").addEventListener("keydown", e => { if (e.key === "Enter") addFolderFromManager(); });
-
   $("#btn-save-client").addEventListener("click", saveClientId);
   $("#set-client-id").addEventListener("keydown", e => { if (e.key === "Enter") saveClientId(); });
   $("#btn-connect").addEventListener("click", connectSpotify);
@@ -1376,19 +1546,8 @@ function wire() {
   $("#link-save").addEventListener("click", saveLink);
   $("#link-overlay").addEventListener("click", e => { if (e.target === $("#link-overlay")) closeLinkModal(); });
 
-  $("#link-spotify").addEventListener("change", () => {
-    const sel = $("#link-spotify");
-    const opt = sel.options[sel.selectedIndex];
-    if (!opt) return;
-    linkState.spotifyId = opt.value;
-    linkState.spotifyName = opt.dataset.name || opt.textContent;
-    linkState.trackCount = Number(opt.dataset.total || 0);
-    if (!$("#link-name").value.trim()) $("#link-name").value = linkState.spotifyName;
-    setSpotifyStatus();
-    updateLinkHint();
-  });
   $("#link-spotify-filter").addEventListener("input", () => {
-    renderSpotifyOptions();
+    if (state.spotifyFolders) renderSpotifyTree();
   });
   $("#link-traktor").addEventListener("change", updateLinkHint);
   $("#link-traktor-filter").addEventListener("input", () => {
@@ -1400,8 +1559,10 @@ function wire() {
   $("#btn-load-playlist").addEventListener("click", loadPlaylistFromInput);
   $("#btn-reload-playlists").addEventListener("click", async () => {
     state.spotifyPlaylists = null;
-    await loadSpotifyPlaylists(true);
-    renderSpotifyOptions();
+    state.spotifyFolders = null;
+    state.tree = {};
+    await Promise.all([loadSpotifyPlaylists(true), loadSpotifyFolders(true)]);
+    renderSpotifyTree();
   });
 
   $("#detail-close").addEventListener("click", closeDetail);

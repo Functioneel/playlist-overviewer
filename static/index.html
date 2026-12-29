@@ -42,11 +42,6 @@
         <select id="sort-key" class="select tool-select" title="Sort playlists"></select>
         <button class="btn ghost small" id="sort-dir" title="Toggle sort direction">↓</button>
       </div>
-      <div class="toolbar-group">
-        <span class="toolbar-label">Folder</span>
-        <select id="folder-filter" class="select tool-select" title="Show one folder"></select>
-        <button class="btn ghost small" id="btn-manage-folders" title="Create, rename or delete folders">Manage…</button>
-      </div>
       <div class="toolbar-hint" id="own-order-hint" hidden>Use ↑ / ↓ on a card to change your own order.</div>
     </section>
 
@@ -123,19 +118,10 @@
         </button>
       </header>
       <div class="modal-body">
-        <div class="link-top-fields">
-          <label class="field">
-            <span>Display name (optional)</span>
-            <input type="text" id="link-name" placeholder="e.g. Friday Set" autocomplete="off">
-          </label>
-          <label class="field">
-            <span>Folder</span>
-            <span class="input-row">
-              <select id="link-folder" class="select"></select>
-              <input type="text" id="link-folder-new" placeholder="new folder…" autocomplete="off">
-            </span>
-          </label>
-        </div>
+        <label class="field">
+          <span>Display name (optional)</span>
+          <input type="text" id="link-name" placeholder="e.g. Friday Set" autocomplete="off">
+        </label>
         <div class="link-columns">
           <div class="link-col">
             <div class="col-title">Spotify playlist</div>
@@ -144,10 +130,10 @@
               <button class="btn ghost small" id="btn-load-playlist">Load</button>
             </div>
             <div class="spotify-status" id="link-spotify-status"></div>
-            <select id="link-spotify" class="select" size="13"></select>
+            <div class="sp-tree" id="link-spotify-tree" role="listbox" aria-label="Spotify playlists"></div>
             <div class="filter-row">
-              <input type="text" id="link-spotify-filter" placeholder="Filter playlists…">
-              <button class="btn ghost small" id="btn-reload-playlists" title="Reload playlists from Spotify">⟳</button>
+              <input type="text" id="link-spotify-filter" placeholder="Filter playlists and folders…">
+              <button class="btn ghost small" id="btn-reload-playlists" title="Reload playlists and folders from Spotify">⟳</button>
             </div>
           </div>
           <div class="link-arrow" aria-hidden="true">
@@ -237,29 +223,6 @@
       </div>
       <footer class="modal-foot">
         <button class="btn ghost" id="merge-cancel">Cancel</button>
-      </footer>
-    </div>
-  </div>
-
-  <!-- folder manager -->
-  <div class="overlay" id="folder-overlay" hidden>
-    <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="folder-title">
-      <header class="modal-head">
-        <h2 id="folder-title">Folders</h2>
-        <button class="icon-btn" id="folder-close" aria-label="Close">
-          <svg viewBox="0 0 24 24" width="20" height="20"><path d="M18.3 5.7 12 12l6.3 6.3-1.4 1.4L10.6 13.4 4.3 19.7 2.9 18.3 9.2 12 2.9 5.7l1.4-1.4L10.6 10.6l6.3-6.3z" fill="currentColor"/></svg>
-        </button>
-      </header>
-      <div class="modal-body">
-        <div class="link-hint">Folders group your linked playlists in this app. Playlists without a folder stay in the root list.</div>
-        <div class="folder-list" id="folder-list"></div>
-        <div class="input-row">
-          <input type="text" id="folder-new" placeholder="New folder name…">
-          <button class="btn ghost small" id="btn-folder-add">Add folder</button>
-        </div>
-      </div>
-      <footer class="modal-foot">
-        <button class="btn ghost" id="folder-cancel">Close</button>
       </footer>
     </div>
   </div>

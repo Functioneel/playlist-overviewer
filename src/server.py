@@ -112,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/spotify/playlist":
                 self._spotify_playlist(query.get("id", [""])[0],
                                        refresh=query.get("refresh", [""])[0] == "1")
+            elif path == "/api/spotify/folders":
+                self._spotify_folders(refresh=query.get("refresh", [""])[0] == "1")
             elif path == "/callback":
                 self._oauth_callback(query)
             elif path.startswith("/api/"):
@@ -159,10 +161,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._extras_ignore(body)
             elif path == "/api/extras/merge":
                 self._extras_merge(body)
-            elif path == "/api/folders":
-                self._folders_update(body)
-            elif path == "/api/folders/rename":
-                self._folders_rename(body)
+            elif path == "/api/extras/ignore_missing":
+                self._extras_ignore_missing(body)
             elif path == "/api/order":
                 self._save_order(body)
             elif path == "/api/sort":
@@ -304,23 +304,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": True, "overview": self.app.overview()})
 
-    def _folders_update(self, body: dict):
-        folders = body.get("folders")
-        if not isinstance(folders, list):
-            self._error("folders must be a list")
-            return
-        self.app.folders_update([str(f) for f in folders])
-        self._json({"ok": True, "folders": self.app.folders(), "overview": self.app.overview()})
-
-    def _folders_rename(self, body: dict):
-        old = str(body.get("old") or "")
-        new = str(body.get("new") or "")
+    def _extras_ignore_missing(self, body: dict):
         try:
-            folders = self.app.rename_folder(old, new)
+            playlist_id = str(body.get("playlist_id") or "")
+            spotify_track_id = str(body.get("spotify_id") or "")
+            ignore = bool(body.get("ignore", True))
+            if not playlist_id or not spotify_track_id:
+                self._error("playlist_id and spotify_id are required")
+                return
+            self.app.ignore_missing(playlist_id, spotify_track_id, ignore)
         except KeyError as exc:
             self._error(str(exc), 404)
             return
-        self._json({"ok": True, "folders": folders, "overview": self.app.overview()})
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._json({"ok": True, "overview": self.app.overview()})
+
+    def _spotify_folders(self, refresh: bool = False):
+        try:
+            data = self.app.spotify_folders(refresh=refresh)
+        except Exception as exc:  # noqa: BLE001 - surfaced in the UI
+            self._json({"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                        "folders": [], "pinned": []})
+            return
+        self._json(data)
 
     def _save_order(self, body: dict):
         order = body.get("order")
@@ -374,17 +382,15 @@ class Handler(BaseHTTPRequestHandler):
             self._error("A Spotify playlist id (or link) is required")
             return
         name = str(link.get("name") or sp.get("name") or sp_id).strip() or sp_id
-        folder = self.app.ensure_folder(str(link.get("folder") or ""))
         new_link = {
             "name": name,
             "spotify": {"id": sp_id, "name": str(sp.get("name") or "")},
             "traktor": str(link.get("traktor") or ""),
-            "folder": folder,
         }
-        # keep manual decisions (merges / ignored extras) when re-saving the link
+        # keep manual decisions (merges / ignored extras / ignored missing) when re-saving
         for existing in pls:
             if self.app.link_key(existing) == sp_id:
-                for keep in ("merges", "ignored_extras"):
+                for keep in ("merges", "ignored_extras", "ignored_missing"):
                     if existing.get(keep):
                         new_link[keep] = existing[keep]
                 break

@@ -248,49 +248,73 @@ class ServerTests(unittest.TestCase):
         state = urllib.parse.parse_qs(urllib.parse.urlparse(res["authorize_url"]).query)["state"][0]
         self.raw("/callback?code=abc&state=" + urllib.parse.quote(state))
 
-    def _link(self, name="List", spotify_id="plA", traktor="Genre / Big List", folder=""):
+    def _link(self, name="List", spotify_id="plA", traktor="Genre / Big List"):
         _, res = self.post("/api/links", {"link": {
             "name": name, "spotify": {"id": spotify_id, "name": name},
-            "traktor": traktor, "folder": folder}})
+            "traktor": traktor}})
         return res
 
-    # -- folders ----------------------------------------------------------------
-    def test_folders_create_and_assign(self):
+    # -- ignore missing Spotify tracks ------------------------------------------
+    def test_ignore_missing(self):
         self._authorize()
-        res = self._link(name="One", folder="DnB")
-        self.assertEqual(res["overview"]["folders"], ["DnB"])
+        res = self._link(name="One")
         link = res["overview"]["links"][0]
-        self.assertEqual(link["folder"], "DnB")
-        # another link in the same folder, no duplicate folder entry
-        res = self._link(name="Two", spotify_id="plB", folder="DnB")
-        self.assertEqual(res["overview"]["folders"], ["DnB"])
-        # a link without folder stays in root
-        res = self._link(name="Three", spotify_id="plA", traktor="Genre / Tiny", folder="")
-        self.assertEqual(res["overview"]["links"][0]["folder"], "")
-        # the folder list is persisted in config.json
-        with open(self.cfg_path, encoding="utf-8") as fh:
-            self.assertIn("DnB", json.load(fh)["folders"])
+        self.assertEqual(link["missing"], 1)                  # "Lost Track" (sp3)
+        self.assertEqual(link["ignored_missing_count"], 0)
+        self.assertEqual(link["coverage"], 66.7)              # 2 of 3
+        status, res = self.post("/api/extras/ignore_missing", {
+            "playlist_id": "plA", "spotify_id": "sp3", "ignore": True})
+        self.assertEqual(status, 200)
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["missing"], 0)
+        self.assertEqual(link["ignored_missing_count"], 1)
+        self.assertEqual(link["ignored_missing"], ["sp3"])
+        self.assertEqual(link["ignored_missing_rows"][0]["spotify"]["title"], "Lost Track")
+        self.assertEqual(link["missing_rows"], [])
+        # ignored tracks don't hurt coverage: 2 matched of 2 considered
+        self.assertEqual(link["considered"], 2)
+        self.assertEqual(link["coverage"], 100.0)
+        # un-ignore
+        _, res = self.post("/api/extras/ignore_missing", {
+            "playlist_id": "plA", "spotify_id": "sp3", "ignore": False})
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["missing"], 1)
+        self.assertEqual(link["ignored_missing_count"], 0)
+        self.assertEqual(link["coverage"], 66.7)
 
-    def test_folders_update_and_rename(self):
+    def test_ignore_missing_requires_fields_and_known_link(self):
         self._authorize()
-        self._link(name="One", folder="DnB")
-        # add a folder
-        _, res = self.post("/api/folders", {"folders": ["DnB", "House"]})
-        self.assertEqual(res["folders"], ["DnB", "House"])
-        # rename DnB -> Drum & Bass moves the link
-        _, res = self.post("/api/folders/rename", {"old": "DnB", "new": "Drum & Bass"})
-        self.assertEqual(res["folders"], ["Drum & Bass", "House"])
-        self.assertEqual(res["overview"]["links"][0]["folder"], "Drum & Bass")
-        # delete House (no links): just removed
-        _, res = self.post("/api/folders/rename", {"old": "House", "new": ""})
-        self.assertEqual(res["folders"], ["Drum & Bass"])
-        # deleting a folder with links moves them to root
-        _, res = self.post("/api/folders/rename", {"old": "Drum & Bass", "new": ""})
-        self.assertEqual(res["folders"], [])
-        self.assertEqual(res["overview"]["links"][0]["folder"], "")
-        # unknown folder -> 404
-        status, _ = self.post("/api/folders/rename", {"old": "Nope", "new": "X"})
+        self._link(name="One")
+        status, _ = self.post("/api/extras/ignore_missing", {"playlist_id": "plA"})
+        self.assertEqual(status, 400)
+        status, _ = self.post("/api/extras/ignore_missing", {
+            "playlist_id": "nope", "spotify_id": "sp3", "ignore": True})
         self.assertEqual(status, 404)
+
+    def test_ignored_missing_survives_relink(self):
+        self._authorize()
+        self._link(name="One")
+        self.post("/api/extras/ignore_missing", {"playlist_id": "plA", "spotify_id": "sp3", "ignore": True})
+        res = self._link(name="Renamed")
+        link = res["overview"]["links"][0]
+        self.assertEqual(link["ignored_missing_count"], 1)
+
+    def test_folder_endpoints_removed(self):
+        status, _ = self.post("/api/folders", {"folders": ["X"]})
+        self.assertEqual(status, 404)
+        status, _ = self.post("/api/folders/rename", {"old": "X", "new": "Y"})
+        self.assertEqual(status, 404)
+
+    # -- Spotify folders endpoint (backed by local desktop storage) ---------------
+    def test_spotify_folders_endpoint(self):
+        status, r = self.get("/api/spotify/folders")
+        self.assertEqual(status, 200)
+        # the test machine may or may not have a Spotify desktop cache; the
+        # response shape must always be the same
+        self.assertIn("ok", r)
+        self.assertIn("tree", r)
+        self.assertIn("pinned", r)
+        self.assertIsInstance(r["tree"], list)
 
     # -- own order + sort persistence -------------------------------------------
     def test_own_order(self):

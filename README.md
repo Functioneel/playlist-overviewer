@@ -62,9 +62,11 @@ file is re-read whenever it changes on disk.
 
 Click **Link a playlist**:
 
-* **Spotify playlist** — pick from your library (the `<select>` list, with a
-  filter box for large libraries), or **paste a Spotify playlist link/ID**
-  and click **Load** (works for any public playlist too).
+* **Spotify playlist** — a tree of your **real Spotify folders** (see below):
+  the folders pinned in your Spotify library are on top (📌 Pinned), then your
+  library tree, then any playlists that are not in a folder. Click a folder
+  to expand it, type in the filter box to search, or **paste a Spotify
+  playlist link/ID** and click **Load** (works for any public playlist too).
 * **Traktor playlist** — pick from the flattened `folder / name` tree of the
   loaded `collection.nml` (filter box included).
 * Optionally give it a display name, then **Link & compare**.
@@ -76,14 +78,14 @@ Each link is saved in `config.json`:
   "name": "Friday Set",
   "spotify": {"id": "abcdefghijklmnopqrstuv", "name": "Friday Set"},
   "traktor": "Folder / Subfolder / Playlist",
-  "folder": "DnB",
   "ignored_extras": ["X:/:Music/:_Lib/:some-extra.mp3"],
+  "ignored_missing": ["abcdefghijklmnopqrstuv"],
   "merges": {"X:/:Music/:_Lib/:Some File.aiff": "abcdefghijklmnopqrstuv"}
 }
 ```
 
-Only `name`, `spotify.id` and `traktor` are required; `folder`,
-`ignored_extras` and `merges` are added by the extras/folder features.
+Only `name`, `spotify.id` and `traktor` are required; `ignored_extras`,
+`ignored_missing` and `merges` are added by the ignore/merge features.
 Links are keyed by Spotify playlist id — linking the same playlist again
 replaces the old link (its manual merges/ignores are kept).
 
@@ -92,12 +94,17 @@ replaces the old link (its manual merges/ignores are kept).
 * **Matched** — a Spotify track that matched a track in the linked Traktor
   playlist (the Traktor playlist's own entries are the search space).
 * **Missing** — Spotify tracks with no match in that Traktor playlist: the
-  tracks you still have to get.  The cards show them as a compact list with
-  album thumbnails (click one or “+N more” to open the full detail view).
+  tracks you still have to get.  The cards show them as a list with album
+  thumbnails: click the header to **collapse** it, drag the bottom edge to
+  **resize** it (both remembered per playlist), click a track for the full
+  detail view.  In **View tracks → Missing** every track has an **Ignore**
+  button: an ignored track is no longer counted as missing and no longer
+  hurts the coverage percentage (un-ignore it from the “Ignored missing”
+  section below the list).
 * **Extra in Traktor** — tracks in the playlist that are not in the Spotify
   playlist.  Each can be ignored, merged or added to Spotify (see below).
 * **Ignored** — extras you marked as fine; they are no longer counted.
-* **Coverage** — matched / Spotify tracks.
+* **Coverage** — matched / Spotify tracks that are not ignored.
 
 Matching is fuzzy (title similarity + artist tokens + duration when both
 sides have it, and it understands `Artist - Title` vs bare-title difference).
@@ -115,7 +122,6 @@ The toolbar above the cards has a **Sort** picker:
 | Extra in Traktor | most extras first |
 | Spotify tracks / In Traktor | biggest playlists first |
 | Name (A–Z) | alphabetical |
-| Folder | grouped by folder name |
 | **Own order** | the order you arranged yourself |
 
 The ↓/↑ button flips the direction.  The choice is remembered in
@@ -124,18 +130,36 @@ The ↓/↑ button flips the direction.  The choice is remembered in
 With **Own order** selected, every card gets ↑ / ↓ buttons — move playlists
 around as you like.  That order is stored in `config.json` (`"order": [...]`).
 
-## Folders
+## Spotify folders in the link picker
 
-Spotify's Web API does not expose playlist folders, so the app keeps its own:
-folders group the *linked* playlists on the overview.
+The Spotify **Web API does not expose playlist folders** (or the pinned
+items) — they only exist in the Spotify desktop app's "Your Library" tree.
+That tree (the *rootlist*) is cached locally by the Spotify desktop app in a
+LevelDB database under its user data, together with the pinned markers.
+The app reads those files directly (stdlib only — a small LevelDB table
+reader + snappy decoder, see `src/spotify_folders.py`), so no cookie, token
+or extra API call is needed.
 
-* In **Link a playlist / Edit link**: pick a folder or type a new folder name
-  next to the select.
-* **Manage…** (next to the Folder filter) creates, renames and deletes
-  folders.  Deleting a folder keeps its playlists linked and moves them to
-  the root.
-* The **Folder** filter in the toolbar shows only the playlists of one folder.
-  Cards carry a 📁 chip with their folder.
+* Looked for in `%LOCALAPPDATA%\Spotify\Users\<user>-user\primary.ldb` on
+  Windows (and the equivalent Spotify `PersistentCache` / `Users` folders
+  under the home directory on macOS/Linux); the newest account is used.
+  The exact paths are in `src/spotify_folders.py`.
+* The **Link a playlist** picker shows **📌 Pinned** first (pinned folders
+  and playlists), then the folder tree (folders expand on click, nested
+  folders included, `/` and `+` in names decoded), then playlists that are
+  not in a folder.
+* If the desktop app is not installed (or never opened), the picker falls
+  back to the flat playlist list from the Web API.
+* `GET /api/spotify/folders` returns the parsed tree + pinned uris; the ⟳
+  button in the dialog re-reads it.
+
+## Ignoring missing tracks
+
+In **View tracks → Missing**, each missing Spotify track has an **Ignore**
+button.  Ignored tracks move to the “Ignored missing” section (with
+**Un-ignore**) and are not counted as missing; they are also left out of the
+coverage denominator.  Stored per link in `config.json` as
+`"ignored_missing": ["<spotify track id>", ...]`.
 
 ## Extras: ignore, merge, add to Spotify
 
@@ -166,9 +190,10 @@ These choices are stored on the link in `config.json`
 | **Refresh Spotify** | Re-fetches every linked Spotify playlist from the API (overwrites cached snapshots). |
 | *card* → Refresh Spotify | Same, for one playlist only. |
 | *card* → View tracks | Missing (thumbnail list) / Matched / Extra tables for the playlist. |
-| *card* → Edit link | Change the Traktor playlist, display name or folder of a link. |
+| *card* → Edit link | Change the Traktor playlist or display name of a link. |
 | *card* → Unlink | Remove the link from `config.json`. |
 | *card* → ↑ / ↓ | Shown in **Own order** mode: move the playlist. |
+| *card* → missing header | Collapse / expand the missing-tracks list (drag its bottom edge to resize). |
 
 Spotify API responses are cached per playlist in `cache/spotify/<id>.json`, so
 the overview works without hitting the API (and offline) until you click
@@ -178,33 +203,34 @@ thumbnail lists.
 ## Files
 
 ```
-src/server.py      HTTP server + JSON API + OAuth callback
-src/app.py         config, comparison logic (links, matching, overview)
-src/spotify.py     Spotify Web API client (PKCE auth, token refresh, paging, cache)
-src/match.py       fuzzy track matcher
-src/parse.py       Traktor NML / playlist file parsers
-static/            web UI (no build step)
-config.json        port, collection path, client id, linked playlists
-cache/spotify/     tokens and per-playlist snapshots (ignored by git)
+src/server.py           HTTP server + JSON API + OAuth callback
+src/app.py              config, comparison logic (links, matching, overview)
+src/spotify.py          Spotify Web API client (PKCE auth, token refresh, paging, cache)
+src/spotify_folders.py  reads Spotify folders + pinned items from the desktop app's LevelDB
+src/match.py            fuzzy track matcher
+src/parse.py            Traktor NML / playlist file parsers
+static/                 web UI (no build step)
+config.json             port, collection path, client id, linked playlists (ignored by git)
+cache/spotify/          tokens and per-playlist snapshots (ignored by git)
 ```
 
 ### API reference (if you want to script it)
 
 ```
-GET  /api/overview                 comparison for all links + summary + folders/sort/order
+GET  /api/overview                 comparison for all links + summary + sort/order
 GET  /api/state                    collection + Spotify connection + playlist lists
 POST /api/config                   {traktor_nml?, spotify_client_id?, playlists?, port?}
-POST /api/links                    {link: {name, spotify:{id}, traktor, folder}}  /  {link, replace_index}
+POST /api/links                    {link: {name, spotify:{id}, traktor}}  /  {link, replace_index}
 POST /api/links/delete             {key: <spotify id>}
 POST /api/order                    {order: [<spotify id>, ...]}       own order
 POST /api/sort                     {key, dir}                         sort option
-POST /api/folders                  {folders: [name, ...]}           set the folder list
-POST /api/folders/rename           {old, new}  (new "" deletes; links move to root)
 POST /api/extras/ignore            {playlist_id, traktor_key, ignore: true|false}
+POST /api/extras/ignore_missing    {playlist_id, spotify_id, ignore: true|false}
 POST /api/extras/merge             {playlist_id, traktor_key, spotify_id|null}
 POST /api/spotify/auth/start       {authorize_url, redirect_uri}
 GET  /api/spotify/playlists        your library playlists (API)
 GET  /api/spotify/playlist?id=…    cached playlist (+ ?refresh=1 to fetch)
+GET  /api/spotify/folders          real Spotify folders + pinned items (+ ?refresh=1)
 POST /api/spotify/refresh          {id} → re-fetch one playlist
 POST /api/spotify/search           {q, limit} → track results with id/artist/album/image
 POST /api/spotify/add              {playlist_id, spotify_id} → adds the track, refreshes
