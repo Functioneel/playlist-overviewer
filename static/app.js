@@ -188,12 +188,134 @@ async function runTrackCommand(linkKeyValue, spotifyId, btn) {
       toast(res.error || "Could not run the command", true);
     } else {
       toast(`Started: ${res.command}` + (res.cwd ? `  (in ${res.cwd})` : ""), false);
+      if (res.job_id) {
+        await refreshJobs();
+        openRunPanel(res.job_id);
+      }
     }
   } catch (e) {
     toast(e.message, true);
   } finally {
     if (btn && btn.isConnected) { btn.disabled = false; btn.classList.remove("running"); }
   }
+}
+
+/* ---- command output panel (jobs) ---- */
+let jobPollTimer = null;
+
+async function refreshJobs() {
+  try {
+    const res = await api("/api/jobs");
+    state.jobs = res.jobs || [];
+  } catch (e) { /* keep the old list */ }
+  updateOutputButton();
+  return state.jobs;
+}
+
+function updateOutputButton() {
+  const jobs = state.jobs || [];
+  const btn = $("#btn-output");
+  const badge = $("#run-badge");
+  if (!btn) return;
+  btn.hidden = !jobs.length;
+  const running = jobs.filter(j => j.status === "running").length;
+  if (badge) {
+    badge.hidden = !running;
+    badge.textContent = running ? String(running) : "";
+  }
+}
+
+function jobStatusText(job) {
+  if (!job) return "";
+  if (job.status === "running") return "running…";
+  if (job.status === "done") return `done (exit 0)`;
+  if (job.status === "failed") return job.returncode != null ? `failed (exit ${job.returncode})` : "failed";
+  return job.status || "";
+}
+
+function jobLabel(job) {
+  const t = job.title ? `${job.title}${job.artist ? " — " + job.artist : ""}` : job.spotify_id || job.id;
+  const mark = job.status === "running" ? "⏳" : job.status === "done" ? "✓" : "✗";
+  return `${mark} ${t}`;
+}
+
+function renderRunPanel() {
+  const jobId = state.activeJob;
+  const jobs = state.jobs || [];
+  const job = jobs.find(j => j.id === jobId) || jobs[0] || null;
+  const sel = $("#run-job-select");
+  sel.innerHTML = jobs.map(j => `<option value="${esc(j.id)}" ${job && j.id === job.id ? "selected" : ""}>${esc(jobLabel(j))}</option>`).join("");
+  const dot = $("#run-dot");
+  const status = $("#run-status");
+  const meta = $("#run-meta");
+  const out = $("#run-output");
+  if (!job) {
+    dot.className = "run-dot";
+    status.textContent = "";
+    meta.textContent = "";
+    out.textContent = "";
+    return;
+  }
+  dot.className = "run-dot " + (job.status === "running" ? "running" : job.status === "done" ? "done" : "failed");
+  status.textContent = jobStatusText(job);
+  status.className = "run-status " + job.status;
+  const when = job.started_at ? new Date(job.started_at * 1000).toLocaleTimeString() : "";
+  const lines = [
+    job.title ? `${job.title}${job.artist ? " — " + job.artist : ""}` : "",
+    `$ ${job.command}`,
+    job.cwd ? `in ${job.cwd}` : "",
+    `started ${when}${job.pid ? " · pid " + job.pid : ""}${job.ended_at && job.started_at ? " · " + (Math.max(0, job.ended_at - job.started_at)).toFixed(1) + "s" : ""}`,
+    job.error ? `error: ${job.error}` : "",
+  ].filter(Boolean);
+  meta.textContent = lines.join("\n");
+  const wasAtBottom = out.scrollTop + out.clientHeight >= out.scrollHeight - 24;
+  const text = (job.output && job.output.length) ? job.output.join("\n") : "(no output yet)";
+  out.textContent = text;
+  if (wasAtBottom || job.status === "running") out.scrollTop = out.scrollHeight;
+}
+
+function openRunPanel(jobId) {
+  state.activeJob = jobId || (state.jobs[0] && state.jobs[0].id) || null;
+  $("#run-panel").hidden = false;
+  document.body.classList.add("has-run-panel");
+  renderRunPanel();
+  startJobPoll();
+}
+
+async function pollActiveJob() {
+  const id = state.activeJob;
+  if (!id) return;
+  try {
+    const res = await api("/api/job?id=" + encodeURIComponent(id));
+    if (res.ok && res.job) {
+      const idx = state.jobs.findIndex(j => j.id === res.job.id);
+      if (idx >= 0) state.jobs[idx] = res.job; else state.jobs.unshift(res.job);
+      if (!$("#run-panel").hidden && state.activeJob === res.job.id) renderRunPanel();
+      if (res.job.status !== "running") {
+        updateOutputButton();
+        await refreshJobs();
+      }
+    }
+  } catch (e) { /* keep polling */ }
+  const cur = (state.jobs || []).find(j => j.id === state.activeJob);
+  if (!cur || cur.status !== "running") stopJobPoll();
+}
+
+function startJobPoll() {
+  stopJobPoll();
+  const cur = (state.jobs || []).find(j => j.id === state.activeJob);
+  if (!cur || cur.status !== "running") return;
+  jobPollTimer = setInterval(pollActiveJob, 700);
+}
+
+function stopJobPoll() {
+  if (jobPollTimer) { clearInterval(jobPollTimer); jobPollTimer = null; }
+}
+
+function closeRunPanel() {
+  $("#run-panel").hidden = true;
+  document.body.classList.remove("has-run-panel");
+  stopJobPoll();
 }
 
 /* ---- missing list UI state: one shared, configurable height + per-link
@@ -435,10 +557,16 @@ function wirePreview(card) {
   body.dataset.wired = "1";
   let timer = null;
   const save = () => {
-    const h = Math.round(body.getBoundingClientRect().height);
-    if (h >= MIN_MISS_HEIGHT) {
-      setMissingHeight(h);           // applies to every card + persists
-    }
+    // The native resize handle writes the new height into the element's inline
+    // style.  Use that value (not the rendered height, which CSS max-height
+    // (75vh) can cap in a short window — that must never shrink the shared
+    // height).
+    const raw = body.style.height;
+    if (!raw) return;
+    const inline = Math.round(parseFloat(raw));
+    if (!Number.isFinite(inline) || inline < MIN_MISS_HEIGHT) return;
+    if (inline > window.innerHeight * 0.75 + 1) return;   // capped by layout, not a drag
+    if (inline !== missingHeight()) setMissingHeight(inline);   // all cards + persist
   };
   // a ResizeObserver fires when the user drags the native resize handle
   if (window.ResizeObserver) {
@@ -1657,6 +1785,11 @@ async function loadAll() {
     state.overview = ov;
     state.sources = st;
     render();
+    refreshJobs().then(() => {
+      // a command may still be running from before the reload
+      const running = (state.jobs || []).find(j => j.status === "running");
+      if (running && !state.activeJob) { state.activeJob = running.id; startJobPoll(); }
+    });
   } catch (e) {
     toast(e.message, true);
   }
@@ -1774,6 +1907,18 @@ function wire() {
   $("#set-nml").addEventListener("keydown", e => { if (e.key === "Enter") saveNml(); });
   $("#btn-save-command").addEventListener("click", saveCommand);
   $("#set-command").addEventListener("keydown", e => { if (e.key === "Enter") saveCommand(); });
+
+  // command output panel
+  $("#btn-output").addEventListener("click", () => {
+    if (!$("#run-panel").hidden) { closeRunPanel(); return; }
+    openRunPanel(state.activeJob);
+  });
+  $("#run-clear").addEventListener("click", closeRunPanel);
+  $("#run-job-select").addEventListener("change", () => {
+    state.activeJob = $("#run-job-select").value;
+    renderRunPanel();
+    startJobPoll();
+  });
 
   $$("[data-browse]").forEach(b => b.addEventListener("click", () => openBrowse(b.dataset.browse)));
   $("#browse-close").addEventListener("click", closeBrowse);

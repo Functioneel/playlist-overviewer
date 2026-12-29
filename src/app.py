@@ -375,6 +375,10 @@ class App:
         its working directory set to the folder where the playlist's files
         live (so relative paths / "download here" land next to the other
         tracks of the playlist).
+
+        The process' stdout + stderr are captured into a *job* that can be
+        followed live with :meth:`get_job` / :meth:`list_jobs` (the UI shows
+        the output in a panel).
         """
         link = self._find_link(spotify_id)
         template = self._command_template(link)
@@ -408,15 +412,127 @@ class App:
         cwd = self.playlist_file_dir(link)
         if cwd and not os.path.isdir(cwd):
             cwd = ""
+        cmdline = subprocess.list2cmdline(argv)
+        job = self._new_job(spotify_id, spotify_track_id, title, artist, cmdline, argv, cwd,
+                            values["link"])
+        kwargs: dict[str, Any] = {
+            "cwd": cwd or None,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            # no flashing console window; output goes to our pipe
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            proc = subprocess.Popen(argv, cwd=cwd or None)
+            proc = subprocess.Popen(argv, **kwargs)
         except FileNotFoundError:
+            self._fail_job(job["id"], f"Command not found: {argv[0]}")
             raise ValueError(f"Command not found: {argv[0]}") from None
         except OSError as exc:
+            self._fail_job(job["id"], f"Could not run command: {exc}")
             raise ValueError(f"Could not run command: {exc}") from None
-        cmdline = subprocess.list2cmdline(argv)
-        return {"ok": True, "pid": proc.pid, "command": cmdline, "argv": argv,
-                "cwd": cwd, "link": values["link"], "spotify_id": spotify_track_id}
+        job["pid"] = proc.pid
+        job["_proc"] = proc
+        reader = threading.Thread(target=self._read_job_output, args=(job["id"], proc),
+                                  daemon=True)
+        reader.start()
+        return {"ok": True, "job_id": job["id"], "pid": proc.pid, "command": cmdline,
+                "argv": argv, "cwd": cwd, "link": values["link"],
+                "spotify_id": spotify_track_id, "status": job["status"],
+                "job": self._job_public(job)}
+
+    # -- command jobs (captured output) ----------------------------------------
+    JOB_OUTPUT_LIMIT = 4000        # lines kept per job
+    JOB_HISTORY_LIMIT = 30         # jobs kept in memory
+
+    def _new_job(self, playlist_id: str, spotify_track_id: str, title: str, artist: str,
+                 command: str, argv: list[str], cwd: str, link: str) -> dict:
+        with self._lock:
+            jobs = getattr(self, "_jobs", None)
+            if jobs is None:
+                jobs = self._jobs = []
+            self._job_seq = getattr(self, "_job_seq", 0) + 1
+            job = {
+                "id": f"j{self._job_seq}",
+                "playlist_id": playlist_id,
+                "spotify_id": spotify_track_id,
+                "title": title,
+                "artist": artist,
+                "command": command,
+                "argv": argv,
+                "cwd": cwd,
+                "link": link,
+                "pid": None,
+                "status": "running",      # running | done | failed
+                "returncode": None,
+                "started_at": time.time(),
+                "ended_at": None,
+                "output": [],             # captured stdout+stderr lines
+                "error": "",
+            }
+            jobs.insert(0, job)
+            del jobs[self.JOB_HISTORY_LIMIT:]
+            return job
+
+    def _fail_job(self, job_id: str, message: str) -> None:
+        job = self.get_job(job_id)
+        if job is not None:
+            job["status"] = "failed"
+            job["error"] = message
+            job["ended_at"] = time.time()
+            job["output"].append(message)
+
+    def _read_job_output(self, job_id: str, proc) -> None:
+        job = self.get_job(job_id)
+        if job is None:
+            return
+        try:
+            stream = proc.stdout
+            if stream is not None:
+                for raw in iter(stream.readline, ""):
+                    line = raw.rstrip("\r\n")
+                    with self._lock:
+                        if len(job["output"]) < self.JOB_OUTPUT_LIMIT:
+                            job["output"].append(line)
+                        elif len(job["output"]) == self.JOB_OUTPUT_LIMIT:
+                            job["output"].append("… (output truncated)")
+            rc = proc.wait()
+            with self._lock:
+                job["returncode"] = rc
+                job["status"] = "done" if rc == 0 else "failed"
+                job["ended_at"] = time.time()
+        except Exception as exc:  # noqa: BLE001 - keep the job alive
+            with self._lock:
+                job["status"] = "failed"
+                job["error"] = f"{type(exc).__name__}: {exc}"
+                job["ended_at"] = time.time()
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _job_public(job: dict) -> dict:
+        """JSON-friendly view of a job (no process handle)."""
+        return {k: v for k, v in job.items() if not k.startswith("_") and k != "argv"}
+
+    def get_job(self, job_id: str) -> dict | None:
+        with self._lock:
+            for job in getattr(self, "_jobs", []) or []:
+                if job["id"] == job_id:
+                    return job
+        return None
+
+    def list_jobs(self) -> list[dict]:
+        with self._lock:
+            return [self._job_public(j) for j in (getattr(self, "_jobs", []) or [])]
 
     def _find_spotify_track(self, spotify_id: str, spotify_track_id: str):
         """The SpotifyTrack for an id from the linked playlist snapshot."""

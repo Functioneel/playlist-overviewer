@@ -717,6 +717,99 @@ class RunCommandTests(unittest.TestCase):
             self.assertEqual(res["link"], "https://open.spotify.com/track/spMissing")
             self.assertIn("argv", res)
             self.assertTrue(res["pid"] > 0)
+            self.assertTrue(res["job_id"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    # -- captured command output (jobs) -------------------------------------------
+    def _wait_job(self, job_id, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            job = self.app.get_job(job_id)
+            if job is not None and job["status"] != "running":
+                return job
+            time.sleep(0.05)
+        raise AssertionError("job did not finish")
+
+    def _print_command(self, code: str) -> str:
+        return f'"{sys.executable}" -c "{code}" {{link}}'
+
+    def test_command_output_captured(self):
+        code = "import sys;print('hello');print('line two');print('err line', file=sys.stderr);print(sys.argv[1])"
+        self.app.cfg["command"] = self._print_command(code)
+        res = self.app.run_command("plA", "spMissing")
+        self.assertTrue(res["ok"])
+        self.assertIn("job_id", res)
+        job = self._wait_job(res["job_id"])
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["returncode"], 0)
+        # stdout and stderr are merged; the interleaving order is not guaranteed
+        self.assertEqual(sorted(job["output"]), sorted([
+            "hello", "line two", "err line", "https://open.spotify.com/track/spMissing"]))
+        self.assertEqual(job["output"][-1], "https://open.spotify.com/track/spMissing")
+        self.assertEqual(job["title"], "Some Missing Song")
+        self.assertEqual(job["artist"], "Artist X")
+        self.assertEqual(os.path.normcase(job["cwd"]), os.path.normcase(self.lib))
+        self.assertGreater(job["ended_at"], job["started_at"])
+
+    def test_command_failure_exit_code(self):
+        self.app.cfg["command"] = self._print_command("import sys;print('boom');sys.exit(3)")
+        res = self.app.run_command("plA", "spMissing")
+        job = self._wait_job(res["job_id"])
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["returncode"], 3)
+        self.assertEqual(job["output"], ["boom"])
+
+    def test_jobs_list_newest_first(self):
+        self.app.cfg["command"] = self._print_command("print('one')")
+        r1 = self.app.run_command("plA", "spMissing")
+        self._wait_job(r1["job_id"])
+        self.app.cfg["command"] = self._print_command("print('two')")
+        r2 = self.app.run_command("plA", "spMissing")
+        self._wait_job(r2["job_id"])
+        jobs = self.app.list_jobs()
+        self.assertEqual([j["id"] for j in jobs[:2]], [r2["job_id"], r1["job_id"]])
+        self.assertEqual(jobs[0]["output"], ["two"])
+        self.assertNotIn("_proc", jobs[0])
+        self.assertNotIn("argv", jobs[0])
+
+    def test_http_job_endpoints(self):
+        httpd = server_mod.make_server(0, self.cfg_path)
+        httpd.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        httpd.app.cfg["playlists"] = self.app.cfg["playlists"]
+        httpd.app.cfg["command"] = self._print_command("print('from http')")
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            req = urllib.request.Request(
+                base + "/api/run",
+                data=json.dumps({"playlist_id": "plA", "spotify_id": "spMissing"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with _local_open(req) as r:
+                run = json.loads(r.read().decode("utf-8"))
+            job_id = run["job_id"]
+            job = None
+            for _ in range(100):
+                with _local_open(base + "/api/job?id=" + job_id) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                job = data["job"]
+                if job["status"] != "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(job["status"], "done")
+            self.assertEqual(job["output"], ["from http"])
+            with _local_open(base + "/api/jobs") as r:
+                jobs = json.loads(r.read().decode("utf-8"))["jobs"]
+            self.assertEqual(jobs[0]["id"], job_id)
+            # unknown job -> 404
+            try:
+                _local_open(base + "/api/job?id=nope")
+                self.fail("expected 404")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 404)
         finally:
             httpd.shutdown()
             httpd.server_close()

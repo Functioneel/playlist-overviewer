@@ -114,6 +114,14 @@ class Handler(BaseHTTPRequestHandler):
                                        refresh=query.get("refresh", [""])[0] == "1")
             elif path == "/api/spotify/folders":
                 self._spotify_folders(refresh=query.get("refresh", [""])[0] == "1")
+            elif path == "/api/jobs":
+                self._json({"ok": True, "jobs": self.app.list_jobs()})
+            elif path == "/api/job":
+                job = self.app.get_job(query.get("id", [""])[0])
+                if job is None:
+                    self._error("job not found", 404)
+                else:
+                    self._json({"ok": True, "job": self.app._job_public(job)})
             elif path == "/callback":
                 self._oauth_callback(query)
             elif path.startswith("/api/"):

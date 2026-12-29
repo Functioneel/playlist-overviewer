@@ -195,6 +195,25 @@ directory lands next to the other files of that playlist.  The command
 template is stored in `config.json` as `"command"` (a link may override it
 with its own `"command"`).
 
+### Command output
+
+The command's **stdout and stderr are captured** (no console window pops up)
+and shown in a **Command output panel** at the bottom of the page. It opens
+automatically when you press ▶ Run and updates live while the command runs:
+
+* header: status dot (blue = running, green = done, red = failed), a picker
+  for the recent commands (one entry per run: `✓/✗/⏳ track — artist`), the
+  exit status and a **Hide** button;
+* meta: the track, the expanded command line, the folder it runs in, start
+  time, pid and duration;
+* body: the captured output (monospace, scrollable; the last 4000 lines are
+  kept).
+
+The **Output** button in the top bar (shown once a command has run, with a
+badge for running jobs) reopens the panel and switches between the recent
+jobs.  The last 30 jobs are kept in memory by the server; the output is
+polled from `GET /api/job?id=…` while the command is running.
+
 ## Extras: ignore, merge, add to Spotify
 
 Open a playlist's **View tracks** → **Extra in Traktor** tab.  Every extra
@@ -228,7 +247,8 @@ These choices are stored on the link in `config.json`
 | *card* → Unlink | Remove the link from `config.json`. |
 | *card* → ↑ / ↓ | Shown in **Own order** mode: move the playlist. |
 | *card* → missing header | Collapse / expand the missing-tracks list (drag its bottom edge to resize every list). |
-| *card* → ▶ (on a missing track) | Run the configured command for that track, in the playlist's file folder. |
+| *card* → ▶ (on a missing track) | Run the configured command for that track, in the playlist's file folder; output shows in the Command output panel. |
+| **Output** (top bar) | Show the Command output panel again (live output of the ▶ Run commands). |
 | *toolbar* → List height | Height in px of every missing list on the cards. |
 
 Spotify API responses are cached per playlist in `cache/spotify/<id>.json`, so
@@ -263,6 +283,9 @@ POST /api/order                    {order: [<spotify id>, ...]}       own order
 POST /api/sort                     {key, dir}                         sort option
 POST /api/missing_height           {height}  shared height (px) of all missing lists
 POST /api/run                      {playlist_id, spotify_id}  run the command for a missing track
+                                    → {ok, job_id, pid, command, cwd, link, job}
+GET  /api/jobs                     recent command jobs (newest first, incl. output)
+GET  /api/job?id=…                 one job: {status: running|done|failed, returncode, output[], cwd, ...}
 POST /api/extras/ignore            {playlist_id, traktor_key, ignore: true|false}
 POST /api/extras/ignore_missing    {playlist_id, spotify_id, ignore: true|false}
 POST /api/extras/merge             {playlist_id, traktor_key, spotify_id|null}

@@ -26,6 +26,10 @@
         <svg viewBox="0 0 24 24" width="15" height="15"><path d="M12 2a10 10 0 0 0-9.95 9h2.02a8 8 0 0 1 13.66-5.66L12 11h8V3l-2.34 2.34A9.96 9.96 0 0 0 12 2zm0 18a8 8 0 0 1-6.66-3.66L12 13H4v8l2.34-2.34A9.96 9.96 0 0 0 22 13h-2.02A8 8 0 0 1 12 20z" fill="currentColor"/></svg>
         Refresh Spotify
       </button>
+      <button class="btn ghost" id="btn-output" title="Show the output of the last Run commands" hidden>
+        <svg viewBox="0 0 24 24" width="15" height="15"><path d="M4 5h16v14H4V5zm2 2v10h12V7H6zm1.5 2.5 3 2.5-3 2.5V9.5zM13 15h4v1.5h-4V15z" fill="currentColor"/></svg>
+        Output <span class="run-badge" id="run-badge" hidden></span>
+      </button>
       <button class="btn primary" id="btn-add">
         <svg viewBox="0 0 24 24" width="15" height="15"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" fill="currentColor"/></svg>
         Link a playlist
@@ -245,6 +249,19 @@
       </footer>
     </div>
   </div>
+
+  <!-- command output: live output of the ▶ Run commands -->
+  <section class="run-panel" id="run-panel" hidden aria-label="Command output">
+    <header class="run-head">
+      <span class="run-dot" id="run-dot"></span>
+      <span class="run-title">Command output</span>
+      <select id="run-job-select" class="select run-select" title="Recent commands"></select>
+      <span class="run-status" id="run-status"></span>
+      <button class="btn ghost small" id="run-clear" title="Hide the output panel">Hide</button>
+    </header>
+    <div class="run-meta" id="run-meta"></div>
+    <pre class="run-output" id="run-output"></pre>
+  </section>
 
   <div class="toast" id="toast" hidden></div>
   <script src="/app.js"></script>
