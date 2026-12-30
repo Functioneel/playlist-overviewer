@@ -964,7 +964,9 @@ function renderDetailTab(name) {
         <td><div class="t-track"><span class="t-thumb-wrap">${spThumb(m.spotify)}</span><div><div class="t-title">${esc(m.spotify.title)}</div><div class="t-artist">${esc(m.spotify.artist || "")}</div></div></div></td>
         <td><div class="t-title">${esc(m.traktor.title)}</div><div class="t-artist">${esc(m.traktor.artist || "")}</div></td>
         <td><div class="t-path" title="${esc(m.traktor.path)}">${esc(shortPath(m.traktor.path, 42))} ${m.traktor.exists ? "" : `<span class="chip err">file missing</span>`}</div></td>
-        <td>${m.manual ? `<span class="chip sp" title="Merged manually — remove in the extra tab">merged</span>` : `<span class="score-pill ${scoreClass(m.score)}">${m.score.toFixed(2)}</span>`}</td>
+        <td>${m.manual ? `<span class="chip sp" title="Merged manually — the extra is treated as this Spotify track">merged</span>`
+          : m.auto_merged ? `<span class="chip sp" title="Auto-merged: the Traktor extra has the same title and duration as this Spotify track">merged ✨</span>`
+          : `<span class="score-pill ${scoreClass(m.score)}">${m.score.toFixed(2)}</span>`}</td>
       </tr>`).join("") + `</tbody></table>`;
   } else {
     const extras = link.extra_rows || [];
@@ -973,10 +975,11 @@ function renderDetailTab(name) {
       body.innerHTML = `<div class="empty" style="padding:30px"><h3>No extra tracks</h3><p>The Traktor playlist has no tracks beyond the Spotify playlist.</p></div>`;
       return;
     }
+    const mergedKeys = new Set(Object.keys(link.merges || {}));
     body.innerHTML = `<table class="tbl"><thead><tr><th>#</th><th>Traktor track</th><th>File</th><th>On disk</th><th>Actions</th></tr></thead><tbody>` +
       extras.map((e, i) => `<tr data-extra-key="${esc(e.key)}">
         <td class="num">${i + 1}</td>
-        <td><div class="t-title">${esc(e.title)}</div><div class="t-artist">${esc(e.artist || "")}</div></td>
+        <td><div class="t-title">${esc(e.title)} ${mergedKeys.has(e.key) ? `<span class="chip warn" title="This extra is merged to a Spotify track that is already matched by another Traktor entry — it stays an extra (only one Traktor entry can match a Spotify track)">merged to a track that's already matched</span>` : ""}</div><div class="t-artist">${esc(e.artist || "")}</div></td>
         <td><div class="t-path" title="${esc(e.path)}">${esc(shortPath(e.path, 36))}</div></td>
         <td>${e.exists ? `<span class="chip sp">present</span>` : `<span class="chip err">missing</span>`}</td>
         <td class="extra-actions">
@@ -1039,7 +1042,13 @@ async function doMergeExtra(link, traktorKey, spotifyId) {
       playlist_id: linkKey(link), traktor_key: traktorKey, spotify_id: spotifyId,
     }) });
     afterOverviewUpdate(res.overview);
-    toast(spotifyId ? "Merged with Spotify track" : "Merge removed");
+    if (!spotifyId) { toast("Merge removed"); return; }
+    // is the extra gone from the extra list (the merge took effect)?
+    const fresh = (res.overview.links || []).find(l => linkKey(l) === linkKey(link));
+    const stillExtra = fresh && (fresh.extra_rows || []).some(e => e.key === traktorKey);
+    toast(stillExtra
+      ? "Merged — that Spotify track is already matched by another Traktor entry, so this extra stays an extra"
+      : "Merged with Spotify track");
   } catch (e) { toast(e.message, true); }
 }
 

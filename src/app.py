@@ -421,6 +421,10 @@ class App:
             link = self._find_link(spotify_id)
             merges = dict(link.get("merges") or {})
             if target_spotify_id:
+                # re-insert so the newest merge is last in the dict: when two
+                # Traktor entries are merged to the same Spotify track, the
+                # newest merge is the one that counts (see compare_link)
+                merges.pop(traktor_key, None)
                 merges[traktor_key] = str(target_spotify_id)
                 # a merged extra is no longer an ignored one
                 ignored = [k for k in (link.get("ignored_extras") or []) if k != traktor_key]
@@ -894,6 +898,23 @@ class App:
         name = title_key(os.path.splitext(os.path.basename(path))[0])
         return any(w in name for w in words)
 
+    _VERSION_MARKERS = ("remix", "rmx", "vip", "bootleg", "flip", "edit", "dub",
+                        "refix", "rework", "remake", "mashup")
+
+    @classmethod
+    def _version_marker(cls, title: str) -> str:
+        """The version word of a track title ("remix", "vip", ...) or "".
+
+        "Energy In Motion - A.M.C Remix" -> "remix": a file whose name does not
+        contain "remix" is the original, not this track.
+        """
+        from match import title_key
+        words = set(title_key(title or "").split())
+        for w in cls._VERSION_MARKERS:
+            if w in words:
+                return w
+        return ""
+
     @staticmethod
     def _title_words_match(stem: str, track: dict) -> bool:
         """All title words (3+ chars) appear as whole words in the file name.
@@ -976,10 +997,15 @@ class App:
         # keep files whose name has the artist (or the title matches exactly)
         from match import title_key
         want_title = title_key(track.get("title") or "")
+        # a remix / VIP / edit ... must say so in the file name: the original
+        # file is not the remix (and vice versa)
+        need_marker = self._version_marker(track.get("title") or "")
         named = []
         for f in cands:
             stem = os.path.splitext(os.path.basename(f))[0]
             key = title_key(stem)
+            if need_marker and need_marker not in key.split():
+                continue
             if self._artist_matches_file(f, track):
                 named.append(f)
                 continue
@@ -1555,6 +1581,55 @@ class App:
         return {"title": tr.title, "artist": tr.artist, "path": tr.path,
                 "exists": tr.exists, "key": tr.key}
 
+    AUTO_MERGE_DURATION_TOL = 5.0       # seconds: same title + similar length
+
+    @staticmethod
+    def _auto_merge_pairs(sp_tracks, candidates, missing_idx: list[int],
+                          unused_idx: list[int]) -> dict[int, int]:
+        """Pair Traktor extras with still-missing Spotify tracks automatically.
+
+        An extra is merged with the missing track when
+        * the normalised titles are equal ("Bristol Style" == "bristol style"),
+        * both durations are known and within AUTO_MERGE_DURATION_TOL seconds
+          (the artist in the Traktor entry is often wrong — a label name or a
+          stale tag — so the artist is only a tie-breaker, not a requirement),
+        * when several candidates share the title/duration the best artist
+          similarity wins (old -> new).
+        Returns ``{spotify_index: candidate_index}``.
+        """
+        from match import artist_similarity, artist_tokens, title_key
+        tol = App.AUTO_MERGE_DURATION_TOL
+        pairs: list[tuple[float, float, int, int]] = []   # (artist_sim, -dt, i, j)
+        for i in missing_idx:
+            sp = sp_tracks[i]
+            sk = title_key(sp.title)
+            if not sk:
+                continue
+            sp_sec = (sp.duration_ms or 0) / 1000.0
+            if sp_sec <= 0:
+                continue
+            for j in unused_idx:
+                tr = candidates[j]
+                if title_key(tr.title) != sk:
+                    continue
+                tr_sec = tr.playtime or 0.0
+                if tr_sec <= 0:
+                    continue
+                dt = abs(tr_sec - sp_sec)
+                if dt > tol:
+                    continue
+                a_sim = artist_similarity(artist_tokens(tr.artist), artist_tokens(sp.artist))
+                pairs.append((a_sim, -dt, i, j))
+        pairs.sort(key=lambda p: (p[0], p[1]), reverse=True)
+        out: dict[int, int] = {}
+        used_j: set[int] = set()
+        for _a, _d, i, j in pairs:
+            if i in out or j in used_j:
+                continue
+            out[i] = j
+            used_j.add(j)
+        return out
+
     def compare_link(self, link: dict) -> dict[str, Any]:
         """Compare one playlist link and return matched / missing / extra data.
 
@@ -1610,13 +1685,16 @@ class App:
         # manual merges: map spotify index -> (traktor candidate index or None)
         key_to_idx = {tr.key: j for j, tr in enumerate(candidates)}
         manual: dict[int, int] = {}               # spotify index -> candidate index
+        # a merge added later (the last entry in the dict) wins when two
+        # Traktor entries are merged to the same Spotify track (e.g. the same
+        # file in two folders): the most recent merge is the one that counts
         for tkey, sp_spotify_id in merges.items():
             j = key_to_idx.get(tkey)
             if j is None:
                 continue
             for i, sp in enumerate(sp_tracks):
-                if sp.spotify_id == sp_spotify_id and i not in manual:
-                    manual[i] = j
+                if sp.spotify_id == sp_spotify_id:
+                    manual[i] = j          # later entries override earlier ones
                     break
 
         # auto-match only the Spotify tracks that were not merged manually
@@ -1632,9 +1710,35 @@ class App:
         missing_rows = []
         ignored_missing_rows = []
         used_cand: set[int] = set(manual.values())
+        # Auto-merge: a Traktor extra whose title is exactly the title of a
+        # still-missing Spotify track and whose duration matches (the artist
+        # in the Traktor metadata is often wrong — a label name like
+        # "Born On Road", old tag — so the artist can't be trusted here).
+        # A different duration means a different song ("TEST ME" 172s vs
+        # "Test Me" 223s) and is NOT merged.
+        auto_merge: dict[int, int] = {}
+        missing_idx = [i for i, sp in enumerate(sp_tracks)
+                       if i not in manual and i not in auto_by_origin]
+        unused_idx = [j for j in range(len(candidates)) if j not in used_cand]
+        if missing_idx and unused_idx:
+            auto_merge = self._auto_merge_pairs(sp_tracks, candidates, missing_idx, unused_idx)
         for i, sp in enumerate(sp_tracks):
             m = auto_by_origin.get(i)
-            if i in manual:
+            if i in auto_merge:
+                j = auto_merge[i]
+                tr = candidates[j]
+                used_cand.add(j)
+                matched_rows.append({
+                    "index": i + 1,
+                    "spotify": self._spotify_track_dict(sp),
+                    "traktor": self._traktor_track_dict(tr),
+                    "score": 1.0,
+                    "title_sim": 1.0,
+                    "artist_sim": 0.0,
+                    "auto_merged": True,
+                    "manual": False,
+                })
+            elif i in manual:
                 tr = candidates[manual[i]]
                 used_cand.add(manual[i])
                 matched_rows.append({

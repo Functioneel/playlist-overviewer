@@ -316,6 +316,15 @@ row has three actions:
 These choices are stored on the link in `config.json`
 (`"ignored_extras": [...]`, `"merges": {"<traktor key>": "<spotify id>"}`).
 
+**Auto-merge.** A Traktor extra is merged with a still-missing Spotify track
+automatically when the normalised titles are equal **and** the durations
+agree (Traktor `PLAYTIME` vs. the Spotify track length, within 5 seconds).
+This catches extras whose Traktor metadata is wrong — the artist is often a
+label name or an old tag (e.g. `Bristol Style` / "Born On Road") — while a
+different length means a different song and is not merged (e.g. `TEST ME`
+172 s vs `Test Me` 223 s).  Auto-merged pairs show as `merged ✨` in the
+Matched tab; a manual merge always wins over the automatic one.
+
 ## Buttons
 
 | Button | What it does |

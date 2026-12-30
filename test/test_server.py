@@ -400,6 +400,48 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(link["extra_count"], 2)
         self.assertEqual(link["merges"], {})
 
+    def test_auto_merge_by_title_and_duration(self):
+        # Traktor extras whose artist metadata is wrong (a label name, an old
+        # tag) but whose title and duration match a missing Spotify track are
+        # merged automatically.  A different duration is NOT merged.
+        from parse import SpotifyTrack, TraktorTrack
+        from app import App
+        cands = [
+            TraktorTrack("k1", "Bristol Style", "Born On Road", "p1", playtime=161.0),
+            TraktorTrack("k2", "TEST ME", "Chanmina", "p2", playtime=172.0),
+            TraktorTrack("k3", "Other", "X", "p3", playtime=200.0),
+        ]
+        sp = [
+            SpotifyTrack("Bristol Style", "Kelvin 373, Aries", duration_ms=160465),
+            SpotifyTrack("Test Me", "Gouki", duration_ms=223448),      # 51s off
+            SpotifyTrack("Other", "X", duration_ms=200000),
+        ]
+        pairs = App._auto_merge_pairs(sp, cands, [0, 1], [0, 1, 2])
+        self.assertEqual(pairs, {0: 0})       # only Bristol Style (161 vs 160s)
+        # near-equal durations of different songs by the same title also merge
+        pairs = App._auto_merge_pairs(
+            [SpotifyTrack("Bristol Style", "Someone", duration_ms=160465)],
+            [TraktorTrack("k1", "Bristol Style", "Born On Road", "p1", playtime=164.5)],
+            [0], [0])
+        self.assertEqual(pairs, {0: 0})
+
+    def test_merge_extra_newest_merge_wins_for_the_same_spotify_track(self):
+        # two Traktor entries merged to the same Spotify track: the newest
+        # merge is the one that counts (the other stays an extra)
+        self._authorize()
+        res = self._link(name="One")
+        link = res["overview"]["links"][0]
+        gamma_key = next(e["key"] for e in link["extra_rows"] if e["title"] == "Gamma (Ext Remix)")
+        delta_key = next(e["key"] for e in link["extra_rows"] if e["title"] == "Delta")
+        self.post("/api/extras/merge", {"playlist_id": "plA", "traktor_key": gamma_key, "spotify_id": "sp3"})
+        _, res = self.post("/api/extras/merge", {"playlist_id": "plA", "traktor_key": delta_key, "spotify_id": "sp3"})
+        link = res["overview"]["links"][0]
+        manual = [m for m in link["matched_rows"] if m.get("manual")]
+        self.assertEqual(len(manual), 1)
+        self.assertEqual(manual[0]["traktor"]["key"], delta_key)   # the newest merge
+        self.assertEqual(link["missing"], 0)
+        self.assertEqual(link["extra_count"], 1)                    # gamma is an extra now
+
     def test_merge_extra_drops_ignored(self):
         self._authorize()
         res = self._link(name="One")
