@@ -401,12 +401,33 @@ class Handler(BaseHTTPRequestHandler):
         self._json({**res, "state": self.app.sources_info()})
 
     def _traktor_import(self, body: dict):
-        """What would be imported for a finished job (plan) or import it."""
+        """Plan or apply the "add / fix in Traktor" step.
+
+        Two modes:
+        * ``{job_id}`` — one finished command's downloaded file(s);
+        * ``{playlist_id}`` — everything for a linked playlist: every missing
+          track whose file is on disk (plan: ``items`` with action
+          add/fix/ok/none; with ``apply: true`` and optional ``items`` it is
+          all applied in one edit).
+        ``apply: true`` writes collection.nml (one backup, Traktor must be closed).
+        """
         job_id = str(body.get("job_id") or "")
-        if not job_id:
-            self._error("job_id is required")
-            return
+        playlist_id = str(body.get("playlist_id") or "")
         try:
+            if playlist_id and not job_id:
+                if body.get("apply"):
+                    items = body.get("items")
+                    if items is not None and not isinstance(items, list):
+                        self._error("items must be a list")
+                        return
+                    ok = self.app.import_link_to_traktor(playlist_id, items)
+                    self._json({**ok, "ok": True, "overview": self.app.overview()})
+                else:
+                    self._json({"ok": True, **self.app.plan_link_traktor_import(playlist_id)})
+                return
+            if not job_id:
+                self._error("job_id or playlist_id is required")
+                return
             if body.get("apply"):
                 ok = self.app.import_job_to_traktor(
                     job_id, [str(f) for f in body.get("files") or []] or None)

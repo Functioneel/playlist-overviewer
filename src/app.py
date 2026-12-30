@@ -702,32 +702,25 @@ class App:
     # "[002] SongJob: succeeded: …, / …: downloading: …, / downloaded: …"
     _RESULT_LINE_RE = re.compile(
         r"(?i)\b(?:succeeded|downloading|downloaded|saved|complete|completed|finished)\b")
+    _AUDIO_EXT_RE = re.compile(r"\.(?:flac|aiff|aif|wav|mp3|m4a|ogg|opus|wma|mp4)(?![\w])", re.I)
 
     def _files_after(self, job: dict) -> list[str]:
-        """Audio files in the job's folder that changed during the run.
+        """Audio files in the job's folder that did NOT exist before the run.
 
-        A file counts when it did not exist before the command started, or
-        its modification time changed (sockseek skips a download that it
-        considers "already exists" — a new run leaves the old file in place;
-        a real download rewrites it).
+        Only new files: an mtime check would also catch files another job
+        downloaded seconds earlier (jobs run back to back).
         """
         cwd = job.get("cwd") or ""
         if not cwd or not os.path.isdir(cwd):
             return []
         before = job.get("_before") or set()
-        started = job.get("started_at") or 0.0
         out: list[str] = []
         for root, _dirs, files in os.walk(cwd):
             for name in files:
                 if not name.lower().endswith(self.AUDIO_EXTS):
                     continue
                 path = os.path.join(root, name)
-                norm = os.path.normcase(path)
-                try:
-                    mtime = os.path.getmtime(path)
-                except OSError:
-                    continue
-                if norm not in before or mtime >= started - 2:
+                if os.path.normcase(path) not in before:
                     out.append(path)
         return out
 
@@ -736,7 +729,9 @@ class App:
 
         Downloaders print the target file, so this finds the result even when
         the file name lacks the track title (e.g. "01 - BALANCE.flac") and the
-        file was already there before the command ran.
+        file was already there before the command ran.  The path is taken
+        from the end of the line (file names may contain spaces, "&" and
+        brackets): after the last ": " that precedes the extension.
         """
         cwd = job.get("cwd") or ""
         out: list[str] = []
@@ -744,18 +739,48 @@ class App:
         for line in job.get("output") or []:
             if not self._RESULT_LINE_RE.search(line):
                 continue
-            for raw in re.findall(r"[^\s\"'<>|]+", line):
-                p = raw.strip().rstrip(",;")
-                if not p.lower().endswith(self.AUDIO_EXTS):
-                    continue
-                if not os.path.isabs(p):
-                    p = os.path.join(cwd, p) if cwd else ""
+            for m in self._AUDIO_EXT_RE.finditer(line):
+                end = m.end()
+                # "...flac.incomplete" or an "Output: <abs path>" line
+                if line[end:end + 11].lower() == ".incomplete":
+                    s = line.rfind("Output:", 0, end)
+                    p = line[s + 7:end].strip() if s >= 0 else ""
+                    if not p or not os.path.isabs(p):
+                        continue
+                else:
+                    colon = line.rfind(": ", 0, end)
+                    p = line[colon + 2:end] if colon >= 0 else line[:end].strip()
+                    if not p:
+                        continue
+                    if not os.path.isabs(p):
+                        p = self._locate_output_path(cwd, p)
+                        if not p:
+                            continue
                 p = os.path.normpath(p)
                 norm = os.path.normcase(p)
                 if p and norm not in seen and os.path.isfile(p):
                     seen.add(norm)
                     out.append(p)
         return out
+
+    @staticmethod
+    def _locate_output_path(cwd: str, reported: str) -> str:
+        """Find the local file a downloader's reported path refers to.
+
+        Sockseek prints the sender's path (peer/../Artist/Title.flac) while
+        the file is saved in the working directory (usually directly by its
+        file name).  Try the tail parts joined to cwd, and finally the bare
+        file name in cwd.
+        """
+        if not cwd:
+            return ""
+        parts = [x for x in reported.replace("/", "\\").split("\\") if x and x != ".."]
+        cands = [os.path.join(cwd, *parts[i:]) for i in range(len(parts) - 1)]
+        cands.append(os.path.join(cwd, parts[-1] if parts else reported))
+        for c in cands:
+            if os.path.isfile(c):
+                return c
+        return ""
 
     def plan_traktor_import(self, job_id: str) -> dict:
         """What importing the job's downloaded file into its Traktor playlist would do."""
@@ -855,6 +880,271 @@ class App:
         # re-read the collection so the comparison picks up the new tracks
         self.refresh(force=True)
         # the job no longer needs its "before" snapshot for this file
+        res["traktor_open"] = False
+        return res
+
+    # -- link level: add/fix everything for a playlist in one go ----------------
+    def _artist_matches_file(self, path: str, track: dict) -> bool:
+        """Does the file's name contain the first artist (or a word of it)?"""
+        from match import title_key
+        first = title_key(first_artist((track or {}).get("artist") or ""))
+        words = [w for w in first.split() if len(w) >= 3]
+        if not words:
+            return False
+        name = title_key(os.path.splitext(os.path.basename(path))[0])
+        return any(w in name for w in words)
+
+    @staticmethod
+    def _title_words_match(stem: str, track: dict) -> bool:
+        """All title words (3+ chars) appear as whole words in the file name.
+
+        "I Like It Bad" does not match "I LIKE IT" (extra word "bad"), while
+        "01 - Stay Focused" matches "Stay Focused".  A running word check
+        prevents substring matches from picking a different song.
+        """
+        from match import _tokens, title_key
+        title = (track or {}).get("title") or ""
+        want = _tokens(title)
+        if not want:
+            return False
+        have = set(title_key(stem).split())
+        if not all(w in have for w in want):
+            return False
+        # and no extra word that is not in the title at all (a track number
+        # may be in the name: "01 - Title")
+        title_words = set(title_key(title).split())
+        extra = [w for w in have if w not in title_words and not w.isdigit()]
+        return not extra
+
+    @staticmethod
+    def _entry_matches_other_spotify(compared: dict, traktor_key: str, spotify_id: str) -> bool:
+        """Is this collection entry already matched (or merged) to another
+        Spotify track of the playlist (a remix vs. its original, say)?"""
+        want = (traktor_key or "").lower()
+        if not want:
+            return False
+        for m in compared.get("matched_rows") or []:
+            tr = m.get("traktor") or {}
+            if (tr.get("key") or "").lower() == want:
+                sp = (m.get("spotify") or {}).get("spotify_id") or ""
+                if sp and sp != spotify_id:
+                    return True
+        for k, v in (compared.get("merges") or {}).items():
+            if (k or "").lower() == want and v and v != spotify_id:
+                return True
+        return False
+
+    @staticmethod
+    def _name_has_artist_part(stem: str) -> bool:
+        """Does the file name look like it names an artist ("Artist - Title")?
+
+        "01 - Title" / "01. Title" / "Title (Remix)" do not; "Artist - Title",
+        "Artist_Title" and "Artist_Album_01_Title" do.
+        """
+        s = stem.strip()
+        if " - " in s or "_" in s or " -" in s:
+            head = re.split(r" - |_", s, 1)[0].strip()
+            # a leading track number ("01 - Title") is not an artist
+            if not re.fullmatch(r"(?i)(?:disc\s*)?\d+(?:[.)]|$)?", head or ""):
+                return True
+        # "Artist. Title" / "Artist - Title" already covered; "Artist, Other - Title" too
+        return False
+
+    def _pick_missing_file(self, link: dict, track: dict, playlist_keys: set[str],
+                           nml: str, playlist: str) -> tuple[str, str, str]:
+        """Pick the file on disk for a missing track.
+
+        Returns ``(path, action, reason)``.  Candidates come from the
+        playlist's own folder first, then the collection's other folders; a
+        file is only used when its name carries the artist too (title-only
+        matches pick up unrelated tracks, e.g. "Back to Your Roots" for
+        "Back To You").  Preference order:
+        1. a candidate already in the Traktor playlist (no new row; maybe a
+           metadata fix) — newest first;
+        2. a candidate not in the collection yet (new download) — newest first,
+           title-only is fine for these;
+        3. a candidate in the collection only (add it to the playlist).
+        """
+        cwd = self.playlist_file_dir(link)
+        cands: list[str] = []
+        for pool in (True, False):
+            for f in self.find_existing_track_files(link, track, cwd, local_only=pool):
+                if f not in cands:
+                    cands.append(f)
+        if not cands:
+            return "", "none", "no file on disk"
+        # keep files whose name has the artist (or the title matches exactly)
+        from match import title_key
+        want_title = title_key(track.get("title") or "")
+        named = []
+        for f in cands:
+            stem = os.path.splitext(os.path.basename(f))[0]
+            key = title_key(stem)
+            if self._artist_matches_file(f, track):
+                named.append(f)
+                continue
+            # no artist word in the name: acceptable when the name is
+            # "01 - Title" (no artist claim) or when the artist part of an
+            # "Artist - Title" / "Artist_Album_Track_Title" name is missing
+            has_artist_claim = self._name_has_artist_part(stem)
+            if not has_artist_claim and want_title and self._title_words_match(stem, track):
+                named.append(f)
+        cands = named
+        if not cands:
+            return "", "none", "no file matches the artist"
+        coll = self.collection_file_keys()
+        in_pl = {k.lower() for k in playlist_keys}
+
+        def rank(f: str) -> tuple:
+            k = self._collection_key(f)
+            try:
+                mtime = os.path.getmtime(f)
+            except OSError:
+                mtime = 0.0
+            if k in in_pl:
+                group = 0
+            elif k not in coll:
+                group = 1        # a fresh download: not in the collection yet
+            else:
+                group = 2        # in the collection (another playlist)
+            return (group, -mtime)
+
+        cands.sort(key=rank)
+        pick = cands[0]
+        k = self._collection_key(pick)
+        if k in in_pl:
+            return pick, "check", ""
+        if k not in coll:
+            return pick, "add", ""
+        return pick, "add", "in the Traktor collection but not in this playlist"
+
+    def plan_link_traktor_import(self, playlist_id: str) -> dict:
+        """For every missing track of a link: is the file on disk, and what
+        would importing it into Traktor do?
+
+        Returns ``{"playlist", "traktor_playlist", "items": [...],
+        "total": n, "addable": n, "fixable": n, "traktor_open"}``.  Each item:
+        ``{"spotify_id", "title", "artist", "files", "action", "reason"}``
+        with ``action``:
+
+        * ``add``  — file on disk, not in the Traktor playlist yet (added to
+                     the playlist; a new collection entry is made if the file
+                     is not in the collection);
+        * ``fix``  — file already in the playlist, but the collection entry's
+                     TITLE/ARTIST differ from the Spotify track;
+        * ``ok``   — file already in the playlist with matching metadata;
+        * ``none`` — no usable file on disk (``reason`` says why).
+        Nothing is written.
+        """
+        link = self._find_link(playlist_id)
+        traktor_path = str(link.get("traktor") or "")
+        nml = self.cfg.get("traktor_nml", "")
+        compared = self.compare_link(link)
+        cmd = self.cfg.get("command") or ""
+        out: dict = {"playlist": playlist_id, "traktor_playlist": traktor_path,
+                     "items": [], "total": 0, "addable": 0, "fixable": 0,
+                     "traktor_open": self.traktor_running()}
+        text = ""
+        if nml and os.path.isfile(nml):
+            try:
+                with open(nml, "r", encoding="utf-8", newline="") as fh:
+                    text = fh.read()
+            except OSError:
+                text = ""
+        pl_node = traktor_import.find_playlist(text, traktor_path) if text else None
+        playlist_keys = set(traktor_import.playlist_keys(text, pl_node)) if pl_node else set()
+        for m in compared.get("missing_rows") or []:
+            sp = m.get("spotify") or {}
+            track = {"title": sp.get("title") or "", "artist": sp.get("artist") or "",
+                     "_command": cmd, "spotify_id": sp.get("spotify_id") or ""}
+            item = {"spotify_id": track["spotify_id"], "title": track["title"],
+                    "artist": track["artist"], "files": [], "action": "none",
+                    "reason": "no file on disk"}
+            if text:
+                pick, action, reason = self._pick_missing_file(
+                    link, track, playlist_keys, nml, traktor_path)
+                if pick:
+                    item["files"] = [pick]
+                    item["reason"] = reason
+                    if action == "add":
+                        item["action"] = "add"
+                    elif action == "check":
+                        # it is in the playlist: does the entry match the track?
+                        plan = traktor_import.plan_import(nml, traktor_path, [pick], track=track)
+                        if plan.get("metadata_to_fix"):
+                            # the entry belongs to another track of this playlist
+                            # (same title, e.g. a remix and its original): the
+                            # file is taken; renaming it would just break the
+                            # other match, so leave it alone
+                            key = self._collection_key(pick)
+                            entry = (plan.get("metadata_to_fix") or [{}])[0]
+                            if self._entry_matches_other_spotify(compared, key, track["spotify_id"]):
+                                item["action"] = "none"
+                                item["reason"] = "file is already in the playlist for another version of the track"
+                            else:
+                                item["action"] = "fix"
+                        elif plan.get("already_in_playlist"):
+                            item["action"] = "ok"
+                            item["reason"] = "already in Traktor playlist"
+                        else:
+                            item["reason"] = "not in the Traktor playlist"
+            out["items"].append(item)
+        out["total"] = len(out["items"])
+        out["addable"] = sum(1 for i in out["items"] if i["action"] == "add")
+        out["fixable"] = sum(1 for i in out["items"] if i["action"] == "fix")
+        return out
+
+    def import_link_to_traktor(self, playlist_id: str, items: list[dict] | None = None) -> dict:
+        """Add + fix in one go: everything a :meth:`plan_link_traktor_import` planned.
+
+        ``items`` is the plan's list (or a subset: ``[{"spotify_id", "files"}]``);
+        when omitted the plan is recomputed.  Files are added to the playlist
+        (new collection entries when needed) and collection entries whose
+        TITLE/ARTIST differ from the Spotify track are corrected.  One
+        collection.nml edit, one backup.  Refuses while Traktor is running.
+        """
+        link = self._find_link(playlist_id)
+        traktor_path = str(link.get("traktor") or "")
+        if self.traktor_running():
+            raise ValueError("Traktor is open — close Traktor first (it rewrites collection.nml on exit)")
+        nml = self.cfg.get("traktor_nml", "")
+        if not nml or not os.path.isfile(nml):
+            raise ValueError("collection.nml not found (set it in Settings)")
+        if not traktor_path:
+            raise ValueError("This link has no Traktor playlist")
+        plan = self.plan_link_traktor_import(playlist_id)
+        by_id = {i["spotify_id"]: i for i in plan["items"] if i["action"] in ("add", "fix")}
+        chosen = []
+        if items is not None:
+            for it in items:
+                sid = str(it.get("spotify_id") or "")
+                if sid in by_id:
+                    chosen.append(by_id[sid])
+        else:
+            chosen = list(by_id.values())
+        if not chosen:
+            return {"error": "", "added_count": 0, "added_to_playlist_count": 0,
+                    "fixed_metadata": 0, "backup": "", "items": [],
+                    "traktor_playlist": traktor_path}
+        # the missing track metadata (Spotify) is what fixes the entries
+        compared = self.compare_link(link)
+        sp_by_id = {}
+        for m in compared.get("missing_rows") or []:
+            sp = m.get("spotify") or {}
+            if sp.get("spotify_id"):
+                sp_by_id[sp["spotify_id"]] = sp
+        # one collection.nml edit for the whole batch: (file, track) pairs
+        pairs: list[tuple[str, dict]] = []
+        for it in chosen:
+            sp = sp_by_id.get(it["spotify_id"]) or {"title": it["title"], "artist": it["artist"]}
+            track = {"title": sp.get("title") or it["title"], "artist": sp.get("artist") or it["artist"]}
+            for f in (it.get("files") or []):
+                pairs.append((f, track))
+        res = traktor_import.import_many(nml, traktor_path, pairs)
+        if res.get("error"):
+            raise ValueError(res["error"])
+        res["traktor_playlist"] = traktor_path
+        self.refresh(force=True)
         res["traktor_open"] = False
         return res
 
@@ -1064,9 +1354,22 @@ class App:
                 job["status"] = "done" if rc == 0 else "failed"
                 job["ended_at"] = time.time()
             # did this run leave a file behind?  remembered so the panel can
-            # offer to add it to the Traktor playlist
+            # offer to add it to the Traktor playlist.  Files the output names
+            # are exact (the downloader prints the file it saved); only when
+            # the output says nothing useful are new files in the folder used,
+            # and only those named after this track.
             try:
-                left = self._files_after(job)
+                left = self._result_files(job)
+                if not left:
+                    track = job.get("_track") or {}
+                    cwd = job.get("cwd") or ""
+                    left = []
+                    for f in self._files_after(job):
+                        rel = os.path.relpath(f, cwd) if cwd else os.path.basename(f)
+                        ctx = os.path.join(os.path.dirname(rel), os.path.splitext(rel)[0])
+                        ext = os.path.splitext(f)[1].lower()
+                        if self._track_name_matches(ctx, "", track, need_artist=False, ext=ext):
+                            left.append(f)
                 with self._lock:
                     job["result_files"] = left
             except Exception:  # noqa: BLE001 - never fail the job reader on this

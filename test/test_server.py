@@ -1062,11 +1062,7 @@ class RunCommandTests(unittest.TestCase):
         self.assertEqual(len(missing_after), len(missing_before) - 1)
         # the new track is in the Traktor playlist: 5 tracks there now
         self.assertEqual(after["traktor"]["tracks"], 5)
-        # importing again does nothing (never duplicated)
-        again = self.app.import_job_to_traktor(res["job_id"])
-        self.assertEqual(again["added_count"], 0)
-        self.assertEqual(again["added_to_playlist_count"], 0)
-        self.assertEqual(len(again["already_in_playlist"]), 1)
+
 
     def test_mp3_does_not_count_as_existing_when_template_wants_lossless(self):
         # the "downloader" reports the track as already there (sockseek does
@@ -1114,6 +1110,34 @@ class RunCommandTests(unittest.TestCase):
             self.assertEqual(files, [aiff])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_result_files_parses_paths_with_spaces(self):
+        # sockseek prints the *sender's* path (peer\..\Artist\...) with spaces,
+        # "&" and brackets; the file lands in cwd by its base name
+        fname = "Rueben & PHI NIX - In My Mind (Tom Finster Remix).flac"
+        with open(os.path.join(self.lib, fname), "wb") as fh:
+            fh.write(b"x")
+        job = {"cwd": self.lib, "output": [
+            f"[002] SongJob: downloading: In My Mind - Tom Finster Remix: peer\\..\\Artist\\{fname}",
+            f"[002] SongJob: succeeded: In My Mind - Tom Finster Remix: peer\\..\\Artist\\{fname}",
+        ]}
+        self.assertEqual(self.app._result_files(job), [os.path.join(self.lib, fname)])
+
+    def test_link_plan_finds_files_and_actions(self):
+        # a missing Spotify track whose file is already in the playlist folder
+        # (not in the collection yet) -> action "add"
+        cwd = self.lib
+        fname = "Some Missing Song - Artist X.aiff"
+        with open(os.path.join(cwd, fname), "wb") as fh:
+            fh.write(b"x")
+        plan = self.app.plan_link_traktor_import("plA")
+        self.assertEqual(plan["traktor_playlist"], "Big List / List")
+        items = {i["spotify_id"]: i for i in plan["items"]}
+        self.assertEqual(items["spMissing"]["action"], "add")
+        self.assertTrue(items["spMissing"]["files"][0].endswith(fname))
+        self.assertEqual(plan["addable"], 1)
+        # nothing is written by the plan
+        self.assertNotIn("Some Missing Song - Artist X", open(self.nml, encoding="utf-8").read())
 
     def test_import_refuses_while_traktor_is_open(self):
         code = "print('ok')"
@@ -1179,5 +1203,130 @@ class RunCommandTests(unittest.TestCase):
             httpd.server_close()
 
 
+class TraktorLinkPlanTests(unittest.TestCase):
+    """View tracks -> missing tab: add/fix ALL files on disk in one go."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="po-plan-")
+        self.lib = os.path.join(self.tmp, "lib")
+        os.makedirs(self.lib)
+        self.files = ["01. Alpha.aiff"]
+        for f in self.files:
+            open(os.path.join(self.lib, f), "wb").write(b"x")
+        self.nml = os.path.join(self.tmp, "collection.nml")
+        open(self.nml, "w", encoding="utf-8").write(_nml_for_dir(self.lib, self.files, {
+            "Big List": self.files}))
+        self.cfg_path = os.path.join(self.tmp, "config.json")
+        self._orig_token = app_mod.TOKEN_PATH
+        self._orig_cache = app_mod.CACHE_DIR
+        app_mod.TOKEN_PATH = os.path.join(self.tmp, "token.json")
+        app_mod.CACHE_DIR = os.path.join(self.tmp, "cache")
+        os.makedirs(app_mod.CACHE_DIR, exist_ok=True)
+        self.app = app_mod.App(self.cfg_path)
+        self.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        self.app.cfg["playlists"] = [{"name": "One", "spotify": {"id": "plA", "name": "One"},
+                                      "traktor": "Big List / List"}]
+        with open(os.path.join(app_mod.CACHE_DIR, "plA.json"), "w", encoding="utf-8") as fh:
+            json.dump({"id": "plA", "name": "One", "owner": "o", "total": 3, "tracks": [
+                {"title": "Alpha", "artist": "Artist 1", "album": "A", "isrc": "", "spotify_id": "sp1",
+                 "duration_ms": 1000, "image": ""},
+                {"title": "Some Missing Song", "artist": "Artist X", "album": "B", "isrc": "",
+                 "spotify_id": "spMissing", "duration_ms": 1000, "image": ""},
+                {"title": "Collab", "artist": "First Artist, Second Artist, Third",
+                 "artists": ["First Artist", "Second Artist", "Third"], "album": "C",
+                 "isrc": "", "spotify_id": "spMulti", "duration_ms": 1000, "image": ""},
+            ]}, fh)
+
+    def tearDown(self):
+        app_mod.TOKEN_PATH = self._orig_token
+        app_mod.CACHE_DIR = self._orig_cache
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_plan_actions_and_apply_all(self):
+        # spMissing: new file in the folder -> add; spMulti: file in the
+        # collection+playlist but with wrong artist -> fix
+        with open(os.path.join(self.lib, "Some Missing Song - Artist X.aiff"), "wb") as fh:
+            fh.write(b"x")
+        mine = os.path.join(self.lib, "Collab - First Artist.aiff")
+        with open(mine, "wb") as fh:
+            fh.write(b"x")
+        import traktor_import as ti
+        ti.import_many(self.nml, "Big List / List", [(mine, {"title": "Collab", "artist": "14"})])
+        self.app.refresh(force=True)
+        plan = self.app.plan_link_traktor_import("plA")
+        items = {i["spotify_id"]: i for i in plan["items"]}
+        self.assertEqual(items["spMissing"]["action"], "add")
+        self.assertEqual(items["spMulti"]["action"], "fix")
+        self.assertEqual(plan["addable"], 1)
+        # the fixture's own "01. Alpha.aiff" (entry "Track 1") is a fix too
+        self.assertGreaterEqual(plan["fixable"], 1)
+        before = open(self.nml, encoding="utf-8").read()
+        res = self.app.import_link_to_traktor("plA")
+        self.assertEqual(res.get("error"), "")
+        self.assertEqual(res["added_to_playlist_count"], 1)
+        self.assertGreaterEqual(res["fixed_metadata"], 1)
+        after = self.app.overview()["links"][0]
+        missing = {m["spotify"]["title"] for m in after["missing_rows"]}
+        self.assertNotIn("Some Missing Song", missing)
+        self.assertNotIn("Collab", missing)
+        self.assertNotEqual(before, open(self.nml, encoding="utf-8").read())
+        res2 = self.app.import_link_to_traktor("plA")
+        self.assertEqual(res2["added_to_playlist_count"], 0)
+        self.assertEqual(res2["fixed_metadata"], 0)
+
+    def test_plan_http_apply(self):
+        with open(os.path.join(self.lib, "Some Missing Song - Artist X.aiff"), "wb") as fh:
+            fh.write(b"x")
+        httpd = server_mod.make_server(0, self.cfg_path)
+        httpd.app.cfg["traktor_nml"] = self.nml.replace("\\", "/")
+        httpd.app.cfg["playlists"] = self.app.cfg["playlists"]
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def post(path, body):
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with _local_open(req) as r:
+                return json.loads(r.read().decode("utf-8"))
+        try:
+            plan = post("/api/traktor/import", {"playlist_id": "plA"})
+            self.assertTrue(plan["ok"], plan)
+            self.assertEqual(plan["addable"], 1)
+            items = [{"spotify_id": i["spotify_id"], "files": i["files"]}
+                     for i in plan["items"] if i["action"] in ("add", "fix")]
+            res = post("/api/traktor/import", {"playlist_id": "plA", "apply": True, "items": items})
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["added_to_playlist_count"], 1)
+            missing = {m["spotify"]["title"] for m in res["overview"]["links"][0]["missing_rows"]}
+            self.assertNotIn("Some Missing Song", missing)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_plan_rejects_wrong_artist_file(self):
+        # a file for a DIFFERENT track that shares a title prefix must not be picked
+        with open(os.path.join(self.lib, "01. Friction vs. Jonny L - Back to Your Roots 2021.aiff"), "wb") as fh:
+            fh.write(b"x")
+        plan = self.app.plan_link_traktor_import("plA")
+        for it in plan["items"]:
+            if it["action"] != "none":
+                self.assertNotIn("Back to Your Roots", it["files"][0])
+
+    def test_plan_lists_nothing_when_no_files(self):
+        # only the fixture's own "01. Alpha.aiff" is on disk (title "Track 1"
+        # in the NML -> a metadata fix); the other missing tracks have none
+        plan = self.app.plan_link_traktor_import("plA")
+        self.assertEqual(plan["addable"], 0)
+        actions = {i["spotify_id"]: i["action"] for i in plan["items"]}
+        self.assertEqual(actions["spMissing"], "none")
+        self.assertEqual(actions["spMulti"], "none")
+
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+

@@ -449,9 +449,16 @@ def import_files(nml_path: str, playlist_display: str, files: list[str],
         node = find_playlist(new_text, playlist_display)
         new_text = _playlist_add_keys(new_text, node, to_add_keys)
 
-    # the result must still be well-formed XML, or nothing is written
-    ET.fromstring(new_text.encode("utf-8"))
+    backup_path = _write_nml(nml_path, new_text, backup)
+    plan["backup"] = backup_path
+    plan["added_count"] = len(plan["added"])
+    plan["added_to_playlist_count"] = len(to_add_keys)
+    return plan
 
+
+def _write_nml(nml_path: str, new_text: str, backup: bool) -> str:
+    """Validate *new_text* as XML, back the file up and write it atomically."""
+    ET.fromstring(new_text.encode("utf-8"))     # never write broken XML
     backup_path = ""
     if backup:
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -465,7 +472,56 @@ def import_files(nml_path: str, playlist_display: str, files: list[str],
     with open(tmp, "w", encoding="utf-8", newline="") as fh:
         fh.write(new_text)
     os.replace(tmp, nml_path)
-    plan["backup"] = backup_path
-    plan["added_count"] = len(plan["added"])
-    plan["added_to_playlist_count"] = len(to_add_keys)
-    return plan
+    return backup_path
+
+
+def import_many(nml_path: str, playlist_display: str,
+                pairs: list[tuple[str, dict | None]],
+                backup: bool = True) -> dict:
+    """Add/fix several tracks in one edit of collection.nml (one backup).
+
+    ``pairs`` is ``[(file_path, {"title", "artist"}), ...]`` (a pair's track
+    may be None when unknown).  For each pair: add it to the playlist (new
+    collection entry when the file is not in the collection) and correct the
+    collection entry's TITLE/ARTIST when they differ from the track.  The
+    whole batch is applied to one text copy, validated, then written once —
+    so a failure part-way leaves the file untouched.
+    """
+    if not nml_path or not os.path.isfile(nml_path):
+        raise ValueError("collection.nml not found")
+    with open(nml_path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    if find_playlist(text, playlist_display) is None:
+        return {"error": f"Traktor playlist not found: {playlist_display}"}
+    new_text = text
+    added = 0          # new collection entries
+    added_keys: list[str] = []   # primary keys appended to the playlist
+    fixed = 0
+    seen: set[str] = set()
+    for path, track in pairs:
+        if not path or not os.path.isfile(path):
+            continue
+        key = primary_key(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        node = find_playlist(new_text, playlist_display)
+        in_playlist = key in set(playlist_keys(new_text, node))
+        coll = parse_collection(new_text)
+        if key not in coll:
+            new_text = _collection_add_entries(new_text, [_new_file_entry(path, track)])
+            added += 1
+        else:
+            have = coll[key]
+            new_text, ch = _fix_entry_metadata(new_text, key, track)
+            fixed += 1 if ch else 0
+        if not in_playlist and key not in added_keys:
+            added_keys.append(key)
+    if not added_keys and not fixed:
+        return {"error": "", "added_count": 0, "added_to_playlist_count": 0,
+                "fixed_metadata": 0, "backup": ""}
+    node = find_playlist(new_text, playlist_display)
+    new_text = _playlist_add_keys(new_text, node, added_keys)
+    backup_path = _write_nml(nml_path, new_text, backup)
+    return {"error": "", "added_count": added, "added_to_playlist_count": len(added_keys),
+            "fixed_metadata": fixed, "backup": backup_path}

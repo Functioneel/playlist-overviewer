@@ -892,6 +892,10 @@ function renderDetailTab(name) {
           <button class="btn primary small" id="detail-run-checked" title="Run the active template for every checked track — one at a time, in order" ${nChecked ? "" : "disabled"}>▶ Run checked (${nChecked})</button>
           <span class="cm-queue-hint">Runs one at a time; the rest wait in a queue.</span>
         </div>`;
+      // "add / fix all to Traktor": files already on disk for the missing
+      // tracks are added to the Traktor playlist in one go (plan comes from
+      // /api/traktor/import {playlist_id})
+      html += `<div class="traktor-bar" id="detail-traktor-bar" data-traktor-bar="${esc(key)}"></div>`;
       html += `<div class="miss-list detail-miss-list">` +
         missing.map(m => {
           const sp = m.spotify || {};
@@ -948,6 +952,7 @@ function renderDetailTab(name) {
     const runChk = $("#detail-run-checked");
     if (runChk) runChk.addEventListener("click", () => runChecked(key, runChk));
     refreshMissingStates();
+    loadDetailTraktorPlan(key);
   } else if (name === "matched") {
     if (!link.matched_rows.length) {
       body.innerHTML = `<div class="empty" style="padding:30px"><h3>No matches</h3><p>Nothing from the Spotify playlist matched a Traktor track.</p></div>`;
@@ -1079,6 +1084,7 @@ function closeDetail() {
   $("#detail-overlay").hidden = true;
   document.body.style.overflow = "";
   state.detail = null;
+  detailTraktorPlan = null;      // re-plan next time the view opens
 }
 
 /* ------------------------------------------------------------------ */
@@ -2083,6 +2089,96 @@ async function refreshImportStrip(job) {
     `<span class="ri-hint">Edits collection.nml (backup first); shows up as matched after Refresh.</span>`;
   const btn = $("#btn-traktor-import");
   if (btn) btn.addEventListener("click", () => doTraktorImport(job, btn, plan, files));
+}
+
+/* ---- view tracks (detail) -> Missing tab: add / fix ALL to Traktor ---- */
+let detailTraktorPlan = null;      // {key, plan} for the open detail view
+let detailTraktorLoading = false;
+
+async function loadDetailTraktorPlan(key) {
+  const bar = $("#detail-traktor-bar");
+  if (!bar) return;
+  // cached for this key?
+  if (detailTraktorPlan && detailTraktorPlan.key === key && detailTraktorPlan.plan) {
+    renderDetailTraktorBar(key, detailTraktorPlan.plan);
+    return;
+  }
+  bar.innerHTML = `<span class="ri-hint">Checking for files to add to Traktor…</span>`;
+  try {
+    const plan = await api("/api/traktor/import", { method: "POST", body: JSON.stringify({ playlist_id: key }) });
+    detailTraktorPlan = { key, plan };
+    if (!$("#detail-traktor-bar") || state.detail != null && linkKey(state.detail) !== key) return;
+    renderDetailTraktorBar(key, plan);
+  } catch (e) {
+    bar.innerHTML = `<span class="ri-hint">Could not check Traktor import: ${esc(e.message)}</span>`;
+  }
+}
+
+function renderDetailTraktorBar(key, plan) {
+  const bar = $("#detail-traktor-bar");
+  if (!bar || !plan) return;
+  if (plan.error) {
+    bar.innerHTML = `<span class="ri-hint">Traktor import: ${esc(plan.error)}</span>`;
+    return;
+  }
+  const nAdd = plan.addable || 0;
+  const nFix = plan.fixable || 0;
+  const nAll = nAdd + nFix;
+  if (!nAll) {
+    bar.innerHTML = `<span class="ri-hint">No files on disk to add to Traktor` +
+      (plan.traktor_open ? ` — <span class="ri-warn">Traktor is open; close it first.</span>` : "") + `.</span>`;
+    return;
+  }
+  // per-row chips (done, adding, already, none)
+  const byId = {};
+  (plan.items || []).forEach(it => { byId[it.spotify_id] = it; });
+  $$("#detail-body .miss-row[data-missing-id]").forEach(row => {
+    const it = byId[row.dataset.missingId];
+    let chip = row.querySelector(".traktor-chip");
+    if (!chip) {
+      chip = document.createElement("span");
+      chip.className = "traktor-chip";
+      const stateEl = row.querySelector(".miss-state");
+      if (stateEl) row.insertBefore(chip, stateEl); else row.appendChild(chip);
+    }
+    if (!it || it.action === "none") { chip.hidden = true; chip.textContent = ""; chip.className = "traktor-chip"; return; }
+    chip.hidden = false;
+    if (it.action === "add") { chip.className = "traktor-chip add"; chip.textContent = "add to Traktor"; chip.title = "Add " + (it.files || []).map(f => f.split(/[\\/]/).pop()).join(", "); }
+    else if (it.action === "fix") { chip.className = "traktor-chip fix"; chip.textContent = "fix metadata"; chip.title = "Correct the Traktor entry's title/artist"; }
+    else { chip.className = "traktor-chip ok"; chip.textContent = "in Traktor"; chip.title = it.reason || ""; }
+  });
+  const label = nAdd && nFix ? `＋ Add/Fix all to Traktor (${nAll})` : nAdd ? `＋ Add all to Traktor (${nAdd})` : `＋ Fix all in Traktor (${nFix})`;
+  bar.innerHTML = `<span class="ri-text">On disk for missing tracks: <b>${nAdd ? nAdd + " add" : ""}${nAdd && nFix ? " · " : ""}${nFix ? nFix + " fix" : ""}</b></span>` +
+    `<button class="btn primary small" id="btn-traktor-import-all" title="Add every missing track whose file is on disk to the Traktor playlist (and fix wrong entry metadata) — one edit, one backup; Traktor must be closed">${label}</button>` +
+    (plan.traktor_open ? `<span class="ri-warn">Traktor is open — close it first.</span>` : "") +
+    `<span class="ri-hint">Adds to ${esc(plan.traktor_playlist || "")} · edits collection.nml (backup first).</span>`;
+  const btn = $("#btn-traktor-import-all");
+  if (btn) btn.addEventListener("click", () => doTraktorImportAll(key, btn));
+}
+
+async function doTraktorImportAll(key, btn) {
+  const plan = detailTraktorPlan && detailTraktorPlan.key === key ? detailTraktorPlan.plan : null;
+  if (!plan) return;
+  if (plan.traktor_open) { toast("Close Traktor first — it rewrites collection.nml on exit", true); return; }
+  btn.disabled = true;
+  const items = (plan.items || []).filter(i => i.action === "add" || i.action === "fix")
+    .map(i => ({ spotify_id: i.spotify_id, files: i.files }));
+  try {
+    const res = await api("/api/traktor/import", { method: "POST", body: JSON.stringify({ playlist_id: key, apply: true, items }) });
+    if (!res.ok) { toast(res.error || "Could not import into Traktor", true); btn.disabled = false; return; }
+    detailTraktorPlan = null;               // plan is stale now
+    toast(`Traktor: ${res.added_to_playlist_count || 0} added to the playlist` +
+      (res.fixed_metadata ? `, ${res.fixed_metadata} entry fixed` : "") +
+      (res.backup ? ` (backup: ${res.backup.replace(/^.*[\\/]/, "")})` : ""));
+    if (res.overview) { afterOverviewUpdate(res.overview); }
+    // re-plan: the tracks should now be matched and gone from the missing list
+    if (state.detail && linkKey(state.detail) === key) {
+      loadDetailTraktorPlan(key);
+    }
+  } catch (e) {
+    toast(e.message, true);
+    if (btn.isConnected) btn.disabled = false;
+  }
 }
 
 async function doTraktorImport(job, btn, plan, files) {
