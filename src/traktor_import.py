@@ -189,26 +189,30 @@ def guess_artist_title(filename: str, track: dict | None = None) -> tuple[str, s
     """Guess (artist, title) for a new collection entry from the file name.
 
     ``"Artist - Title.aiff"`` is the usual downloader naming.  When the
-    Spotify track is known, a name that starts with the track's title
-    (``"Title - Artist.aiff"``) is not split the wrong way around: the
-    artist then becomes the part that is not the title.
+    Spotify track is known its title/artist are used directly (that is what
+    the comparison matches against), so a file called ``14 - Power.flac``
+    gets the real artist instead of the track number.
     """
     stem = os.path.splitext(filename)[0].replace("_", " ").strip()
+    if track:
+        title = (track.get("title") or "").strip()
+        artist = (track.get("artist") or "").strip()
+        if title:
+            # Spotify's artist list ("Netsky, Urbandawn"): keep the first
+            # artist for the entry, like Traktor does
+            if artist and "," in artist:
+                artist = artist.split(",", 1)[0].strip()
+            if not artist:
+                # fall back to the "Artist - Title" file name
+                if " - " in stem:
+                    left, right = (p.strip() for p in stem.split(" - ", 1))
+                    from match import title_key
+                    if title_key(right) == title_key(title):
+                        artist = left
+            return artist, title
     if " - " not in stem:
         return "", stem
     left, right = (p.strip() for p in stem.split(" - ", 1))
-    if track:
-        title = (track.get("title") or "").strip()
-        if title:
-            from match import title_key
-            lk, rk, tk = title_key(left), title_key(right), title_key(title)
-            # the title at the start of the name -> the rest is the artist
-            if tk and lk == tk and rk != tk:
-                return right, left
-            if tk and rk == tk and lk != tk:
-                return left, right
-            if tk and tk in lk and tk not in rk:
-                return right, left
     return left, right
 
 
@@ -292,10 +296,11 @@ def _collection_add_entries(text: str, entries_xml: list[str]) -> str:
 # high level API
 # ---------------------------------------------------------------------------
 
-def _plan(text: str, playlist_display: str, files: list[str]) -> dict:
+def _plan(text: str, playlist_display: str, files: list[str],
+          track: dict | None = None) -> dict:
     node = find_playlist(text, playlist_display)
     result: dict = {"added": [], "present_in_collection": [], "already_in_playlist": [],
-                    "missing_files": [], "playlist": None, "error": "",
+                    "metadata_to_fix": [], "missing_files": [], "playlist": None, "error": "",
                     "added_count": 0, "added_to_playlist_count": 0, "backup": ""}
     if node is None:
         result["error"] = f"Traktor playlist not found: {playlist_display}"
@@ -319,10 +324,31 @@ def _plan(text: str, playlist_display: str, files: list[str]) -> dict:
             result["present_in_collection"].append({"path": f, "key": key})
         else:
             result["added"].append({"path": f, "key": key})
+        # would the collection entry's TITLE/ARTIST be corrected by the import?
+        if track and key in coll and _entry_metadata_differs(coll[key], track):
+            result["metadata_to_fix"].append({"path": f, "key": key,
+                                              "title": coll[key]["title"],
+                                              "artist": coll[key]["artist"]})
     return result
 
 
-def plan_import(nml_path: str, playlist_display: str, files: list[str]) -> dict:
+def _entry_metadata_differs(have: dict, track: dict | None) -> bool:
+    """Does the stored TITLE/ARTIST differ from the Spotify track?"""
+    if not track or not (track.get("title") or "").strip():
+        return False
+    title = (track.get("title") or "").strip()
+    artist = (track.get("artist") or "").strip()
+    if artist and "," in artist:
+        artist = artist.split(",", 1)[0].strip()
+    if xml_unescape(have.get("title") or "") != title:
+        return True
+    if artist and xml_unescape(have.get("artist") or "") != artist:
+        return True
+    return False
+
+
+def plan_import(nml_path: str, playlist_display: str, files: list[str],
+                track: dict | None = None) -> dict:
     """Work out what importing *files* into the Traktor playlist would do.
 
     Returns ``{"added": [...], "present_in_collection": [...],
@@ -335,7 +361,52 @@ def plan_import(nml_path: str, playlist_display: str, files: list[str]) -> dict:
                 "error": "collection.nml not found"}
     with open(nml_path, "r", encoding="utf-8", newline="") as fh:
         text = fh.read()
-    return _plan(text, playlist_display, files)
+    return _plan(text, playlist_display, files, track)
+
+
+def _fix_entry_metadata(text: str, key: str, track: dict | None) -> tuple[str, bool]:
+    """Correct TITLE/ARTIST of an existing collection entry from the Spotify track.
+
+    Only the two attributes inside that one ``<ENTRY ...>`` open tag are
+    rewritten (rest of the entry and the file are left alone).  Returns
+    (text, changed).
+    """
+    if not track or not (track.get("title") or "").strip():
+        return text, False
+    title = (track.get("title") or "").strip()
+    artist = (track.get("artist") or "").strip()
+    if artist and "," in artist:
+        artist = artist.split(",", 1)[0].strip()
+    cur = parse_collection(text)
+    have = cur.get(key)
+    if have is None:
+        return text, False
+    cm = re.search(r"<COLLECTION\b[^>]*>", text)
+    ce = text.find("</COLLECTION>", cm.end()) if cm else -1
+    if cm is None or ce < 0:
+        return text, False
+    file_attr = f'FILE="{xml_escape(have["file"])}"'
+    dir_attr = f'DIR="{xml_escape(have["dir"])}"'
+    for m in re.finditer(r"<ENTRY\b([^>]*)>((?:(?!</ENTRY>).)*)</ENTRY>", text[cm.end():ce], re.S):
+        body = m.group(2)
+        if file_attr not in body or dir_attr not in body:
+            continue
+        open_tag = m.group(1)
+        new_open = open_tag
+        for attr, want in (("TITLE", title), ("ARTIST", artist)):
+            if not want:
+                continue
+            mm = re.search(attr + r'="([^"]*)"', new_open)
+            if mm is None:
+                new_open = new_open + f' {attr}="{xml_escape(want)}"'
+            elif xml_unescape(mm.group(1)) != want:
+                new_open = new_open[:mm.start(1)] + xml_escape(want) + new_open[mm.end(1):]
+        if new_open == open_tag:
+            return text, False
+        a = cm.end() + m.start(1)
+        b = cm.end() + m.end(1)
+        return text[:a] + new_open + text[b:], True
+    return text, False
 
 
 def import_files(nml_path: str, playlist_display: str, files: list[str],
@@ -343,11 +414,14 @@ def import_files(nml_path: str, playlist_display: str, files: list[str],
     """Add *files* to the Traktor playlist ``playlist_display`` in collection.nml.
 
     * files not yet in the collection get a new collection ``<ENTRY>``;
-    * files already in the collection are only added to the playlist;
+    * files already in the collection are only added to the playlist (and a
+      collection entry whose TITLE/ARTIST do not match the Spotify track yet
+      — e.g. a track number saved as the artist by an older version — is
+      corrected from the track);
     * files already in the playlist are skipped (never duplicated).
 
-    ``track`` (the Spotify track's ``{"title", "artist"}``) helps name a new
-    collection entry when the file name puts the title before the artist.
+    ``track`` (the Spotify track's ``{"title", "artist"}``) names a new
+    collection entry and corrects an existing one when it differs.
     One backup (``collection.nml.bak-<timestamp>``) is written beside the file
     before it is changed.  Returns the plan (+ ``backup`` path and counts).
     """
@@ -355,19 +429,25 @@ def import_files(nml_path: str, playlist_display: str, files: list[str],
         raise ValueError("collection.nml not found")
     with open(nml_path, "r", encoding="utf-8", newline="") as fh:
         text = fh.read()
-    plan = _plan(text, playlist_display, files)
+    plan = _plan(text, playlist_display, files, track)
     if plan["error"]:
         return plan
     to_add_keys = [i["key"] for i in plan["present_in_collection"]] + [i["key"] for i in plan["added"]]
-    if not to_add_keys:
-        return plan
-
+    fix_keys = [i["key"] for i in plan["already_in_playlist"]] + [i["key"] for i in plan["present_in_collection"]]
     new_text = text
+    fixed = 0
+    for k in fix_keys:
+        new_text, ch = _fix_entry_metadata(new_text, k, track)
+        fixed += 1 if ch else 0
+    plan["fixed_metadata"] = fixed
+    if not to_add_keys and not fixed:
+        return plan
     if plan["added"]:
         entries = [_new_file_entry(i["path"], track) for i in plan["added"]]
         new_text = _collection_add_entries(new_text, entries)
-    node = find_playlist(new_text, playlist_display)
-    new_text = _playlist_add_keys(new_text, node, to_add_keys)
+    if to_add_keys:
+        node = find_playlist(new_text, playlist_display)
+        new_text = _playlist_add_keys(new_text, node, to_add_keys)
 
     # the result must still be well-formed XML, or nothing is written
     ET.fromstring(new_text.encode("utf-8"))

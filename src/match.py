@@ -249,6 +249,15 @@ def _tokens(text: str) -> list[str]:
     return [tok for tok in title_key(text).split() if len(tok) >= 3 and tok not in _STOP]
 
 
+def _short_tokens(text: str) -> list[str]:
+    """2-letter words that _tokens drops ("Dr No", "Go", "Oh").
+
+    Only used as a *fallback* candidate key, so a title made of short words
+    still finds its library entries.
+    """
+    return [tok for tok in title_key(text).split() if len(tok) == 2]
+
+
 def _query_tokens(spotify_title: str, spotify_artist: str) -> set[str]:
     toks: set[str] = set()
     for text in (spotify_title, f"{spotify_artist} {spotify_title}", title_base(spotify_title)):
@@ -263,6 +272,7 @@ class TitleIndex:
     tracks: list[TraktorTrack]
     seconds: list[float]
     token: dict[str, list[int]] = field(default_factory=dict)
+    short_token: dict[str, list[int]] = field(default_factory=dict)
 
     def candidates(self, spotify_title: str, spotify_artist: str) -> list[int]:
         hits: list[int] = []
@@ -272,6 +282,21 @@ class TitleIndex:
                 if j not in seen:
                     seen.add(j)
                     hits.append(j)
+        if not hits:
+            # titles made only of short/stop words ("Dr No") have no normal
+            # token: fall back to the 2-letter words, and finally to the whole
+            # candidate list (usually a few dozen to a few hundred entries)
+            shorts: set[str] = set()
+            for text in (spotify_title, title_base(spotify_title),
+                         f"{spotify_artist} {spotify_title}"):
+                shorts.update(_short_tokens(text))
+            for tok in shorts:
+                for j in self.short_token.get(tok, ()):
+                    if j not in seen:
+                        seen.add(j)
+                        hits.append(j)
+            if not hits:
+                hits = list(range(len(self.tracks)))
         return hits
 
 
@@ -280,15 +305,22 @@ def build_title_index(candidates: list[TraktorTrack],
     if seconds is None:
         seconds = [tr.playtime for tr in candidates]
     postings: dict[str, list[int]] = {}
+    short_postings: dict[str, list[int]] = {}
     for j, tr in enumerate(candidates):
         # index both the title and the artist: the artist field may be empty
         # while the title is "Artist - Title", and vice versa
         words = set(_tokens(tr.title)) | set(_tokens(tr.artist))
         for tok in words:
             postings.setdefault(tok, []).append(j)
+        for tok in set(_short_tokens(tr.title)) | set(_short_tokens(tr.artist)):
+            short_postings.setdefault(tok, []).append(j)
     limit = max(TOKEN_DOC_FREQ_LIMIT, len(candidates) // 10)
     postings = {tok: js for tok, js in postings.items() if len(js) <= limit}
-    return TitleIndex(tracks=candidates, seconds=seconds, token=postings)
+    # short words are only a fallback: allow a generous posting limit
+    short_limit = max(400, len(candidates) // 2)
+    short_postings = {tok: js for tok, js in short_postings.items() if len(js) <= short_limit}
+    return TitleIndex(tracks=candidates, seconds=seconds, token=postings,
+                      short_token=short_postings)
 
 
 def match_tracks(spotify_tracks: list[SpotifyTrack], index: TitleIndex,

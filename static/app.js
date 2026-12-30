@@ -2052,37 +2052,47 @@ async function refreshImportStrip(job) {
     el.hidden = true;
     return;
   }
-  // a plan saved before the import ran is stale after a reload: if the files
-  // are already in the playlist, show them as added
-  const n = (plan.added || []).length + (plan.present_in_collection || []).length;
+  // things to do: add the files to the playlist, and/or correct a collection
+  // entry whose TITLE/ARTIST do not match the Spotify track yet
+  const addFiles = [...(plan.added || []), ...(plan.present_in_collection || [])];
+  const n = addFiles.length;
+  const fix = (plan.metadata_to_fix || []);
   const already = (plan.already_in_playlist || []).length;
-  el.hidden = !(n || already);
+  const nFix = fix.filter(f => !plan.imported).length;
+  el.hidden = !(n || nFix || (already && !plan.imported));
   if (el.hidden) return;
-  if (!n) {
+  if (!n && !nFix) {
     el.hidden = false;
+    if (plan.imported) {
+      el.innerHTML = `<span class="ri-ok">✓ Added to Traktor playlist <b>${esc(plan.traktor_playlist || "")}</b>` +
+        (plan.added_count ? ` · new collection entries: ${plan.added_count}` : "") + `</span>`;
+      return;
+    }
     el.innerHTML = `<span class="ri-hint">Already in Traktor playlist <b>${esc(plan.traktor_playlist || "")}</b>.</span>`;
     return;
   }
-  const names = [...(plan.added || []), ...(plan.present_in_collection || [])]
-    .map(f => (f.path || "").replace(/^.*[\\/]/, "")).join(", ");
+  const files = [...addFiles, ...fix].map(f => f.path);
+  const names = files.map(f => (f || "").replace(/^.*[\\/]/, "")).join(", ");
+  let label = `＋ Add to Traktor: ${esc(plan.traktor_playlist || "")} (${n})`;
+  if (!n) label = `＋ Fix Traktor entry (${nFix})`;
+  else if (nFix) label = `＋ Add to Traktor: ${esc(plan.traktor_playlist || "")} (${n}) + fix ${nFix} entry`;
   el.innerHTML = `<span class="ri-text">Downloaded: <b>${esc(names)}</b></span>` +
-    `<button class="btn primary small" id="btn-traktor-import" title="Add the downloaded file(s) to this playlist in collection.nml (Traktor must be closed)">` +
-    `＋ Add to Traktor: ${esc(plan.traktor_playlist || "")} (${n})</button>` +
+    `<button class="btn primary small" id="btn-traktor-import" title="Add the downloaded file(s) to this playlist and correct the collection metadata in collection.nml (Traktor must be closed)">` +
+    label + `</button>` +
     (plan.traktor_open ? `<span class="ri-warn">Traktor is open — close it first.</span>` : "") +
     `<span class="ri-hint">Edits collection.nml (backup first); shows up as matched after Refresh.</span>`;
   const btn = $("#btn-traktor-import");
-  if (btn) btn.addEventListener("click", () => doTraktorImport(job, btn, plan));
+  if (btn) btn.addEventListener("click", () => doTraktorImport(job, btn, plan, files));
 }
 
-async function doTraktorImport(job, btn, plan) {
+async function doTraktorImport(job, btn, plan, files) {
   if (plan.traktor_open) { toast("Close Traktor first — it rewrites collection.nml on exit", true); return; }
-  const files = [...(plan.added || []), ...(plan.present_in_collection || [])].map(f => f.path);
   btn.disabled = true;
   try {
     const res = await api("/api/traktor/import", { method: "POST", body: JSON.stringify({ job_id: job.id, apply: true, files }) });
     if (!res.ok) { toast(res.error || "Could not import into Traktor", true); btn.disabled = false; return; }
     importPlanCache.set(job.id, { ...res, imported: true });
-    toast(`Added to Traktor playlist “${res.traktor_playlist}”` + (res.backup ? ` (backup: ${res.backup.replace(/^.*[\\/]/, "")})` : ""));
+    toast(`Added to Traktor playlist “${res.traktor_playlist}”` + (res.fixed_metadata ? ` · fixed ${res.fixed_metadata} entry` : "") + (res.backup ? ` (backup: ${res.backup.replace(/^.*[\\/]/, "")})` : ""));
     if (res.overview) { afterOverviewUpdate(res.overview); }
     renderRunPanel();
   } catch (e) {

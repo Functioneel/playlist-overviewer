@@ -175,6 +175,15 @@ class MatchTests(unittest.TestCase):
         self.assertNotIn("track", idx.token)  # appears in all 30 -> pruned
         self.assertIn("alpha", match.build_title_index([T("Alpha Beta", "X")]).token)
 
+    def test_short_title_words_still_find_their_entry(self):
+        # "Dr No" has no word of 3+ chars: the token index has nothing for it,
+        # so it must fall back to the short words / the whole list
+        cands = [T("Dr No", "A.M.C"), T("Tsubaki", "Monrroe"), T("Other Song", "X")]
+        tracks = [SpotifyTrack("Dr No", "A.M.C")]
+        res = match.match_tracks(tracks, match.build_title_index(cands))
+        self.assertIn(0, res)
+        self.assertEqual(res[0].traktor_index, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

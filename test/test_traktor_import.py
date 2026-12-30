@@ -205,6 +205,43 @@ class TraktorImportTests(unittest.TestCase):
         self.assertEqual(len(ti.playlist_keys(after, ti.find_playlist(after, "DnB / Sub"))), 2)
         self.assertEqual(len(ti.playlist_keys(after, ti.find_playlist(after, "DnB / DLF"))), 1)
 
+    def test_new_entry_uses_the_spotify_track_title_and_artist(self):
+        # "14 - Power.flac": the name's left part is a track number, not the
+        # artist — the entry gets the Spotify track's artist/title instead
+        path = os.path.join(self.dlf, "14 - Power.flac")
+        with open(path, "wb") as fh:
+            fh.write(b"x")
+        ti.import_files(self.nml, "DnB / DLF", [path],
+                        track={"title": "Power", "artist": "Netsky, Urbandawn"})
+        after = open(self.nml, encoding="utf-8", newline="").read()
+        c = ti.parse_collection(after)
+        e = c[ti.primary_key(path)]
+        self.assertEqual(e["title"], "Power")
+        self.assertEqual(e["artist"], "Netsky")
+
+    def test_existing_entry_metadata_is_fixed_on_reimport(self):
+        # an entry with wrong metadata ("14 - Power" title, no artist)
+        path = os.path.join(self.dlf, "14 - Power.flac")
+        with open(path, "wb") as fh:
+            fh.write(b"x")
+        ti.import_files(self.nml, "DnB / DLF", [path])
+        text = open(self.nml, encoding="utf-8", newline="").read()
+        self.assertIn('TITLE="Power" ARTIST="14"', text)     # the old buggy guess
+        track = {"title": "Power", "artist": "Netsky, Urbandawn"}
+        plan = ti.plan_import(self.nml, "DnB / DLF", [path], track=track)
+        self.assertEqual(len(plan["already_in_playlist"]), 1)
+        self.assertEqual([f["artist"] for f in plan["metadata_to_fix"]], ["14"])
+        res = ti.import_files(self.nml, "DnB / DLF", [path], track=track)
+        self.assertEqual(res["fixed_metadata"], 1)
+        after = open(self.nml, encoding="utf-8", newline="").read()
+        c = ti.parse_collection(after)
+        e = c[ti.primary_key(path)]
+        self.assertEqual(e["title"], "Power")
+        self.assertEqual(e["artist"], "Netsky")
+        self.assertEqual(len(ti.playlist_keys(after, ti.find_playlist(after, "DnB / DLF"))), 2)
+        plan2 = ti.plan_import(self.nml, "DnB / DLF", [path], track=track)
+        self.assertEqual(plan2["metadata_to_fix"], [])
+
     def test_import_missing_nml_raises(self):
         with self.assertRaises(ValueError):
             ti.import_files(os.path.join(self.tmp, "nope.nml"), "DnB / DLF", [self.new_file])

@@ -786,7 +786,8 @@ class App:
             # wants to replace, so it is not offered as the result
             files = self.find_existing_track_files(link, track, job.get("cwd") or "",
                                                        local_only=True)
-        out = traktor_import.plan_import(self.cfg.get("traktor_nml", ""), traktor_path, files)
+        out = traktor_import.plan_import(self.cfg.get("traktor_nml", ""), traktor_path, files,
+                                         track=track)
         out["job_id"] = job_id
         out["files"] = files
         out["traktor_playlist"] = traktor_path
